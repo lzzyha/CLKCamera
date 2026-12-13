@@ -262,6 +262,50 @@ class ApiRoutes(
             }
         }
 
+        // Multi-select download: one zip keeps iOS Safari from blocking a burst of downloads.
+        router.get("/api/v1/media.zip") { req, _ ->
+            authed(req) {
+                val ids = (req.param("ids") ?: "")
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (ids.isEmpty()) return@authed HttpResponse.error(400, "bad_request", "ids required")
+                val files = ids.mapNotNull { id -> backend.mediaFile(id)?.takeIf { it.exists() && it.isFile } }
+                if (files.isEmpty()) return@authed HttpResponse.error(404, "not_found", "no files")
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                HttpResponse(
+                    200,
+                    linkedMapOf(
+                        "Content-Type" to "application/zip",
+                        "Content-Disposition" to "attachment; filename=\"CLK_$stamp.zip\"",
+                    ),
+                ).apply {
+                    streamer = { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        val zip = java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(out, 64 * 1024))
+                        try {
+                            for (file in files) {
+                                runCatching {
+                                    zip.putNextEntry(java.util.zip.ZipEntry(file.name))
+                                    file.inputStream().use { input ->
+                                        while (true) {
+                                            val read = input.read(buffer)
+                                            if (read <= 0) break
+                                            zip.write(buffer, 0, read)
+                                        }
+                                    }
+                                    zip.closeEntry()
+                                }
+                            }
+                            zip.finish()
+                        } finally {
+                            runCatching { zip.flush() }
+                        }
+                    }
+                }
+            }
+        }
+
         router.delete("/api/v1/media/:id") { req, params ->
             authed(req) {
                 val id = params["id"] ?: ""
@@ -269,7 +313,6 @@ class ApiRoutes(
                 else HttpResponse.error(404, "not_found", "unknown media id")
             }
         }
-
         router.get("/api/v1/settings") { req, _ ->
             authed(req) { HttpResponse.json(200, backend.settings().toJson()) }
         }

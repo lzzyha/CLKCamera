@@ -60,6 +60,13 @@ button[disabled]{opacity:.45}
 .vbody img,.vbody video{max-width:100%;max-height:100%;border-radius:12px}
 a.link{display:flex;align-items:center;justify-content:center;text-decoration:none;border-radius:12px;padding:13px 16px;font-weight:600;background:linear-gradient(135deg,#7a2bd6,#c0269a);color:#fff}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(40,24,66,.96);border:1px solid #4a3670;padding:10px 18px;border-radius:999px;font-size:13px;z-index:99}
+.cell.sel{outline:3px solid #e0399b;outline-offset:-3px}
+.cell .tick{position:absolute;left:6px;top:6px;width:22px;height:22px;border-radius:999px;border:2px solid rgba(255,255,255,.85);background:rgba(0,0,0,.35);color:#fff;font-size:13px;line-height:18px;text-align:center;display:none}
+.cell.sel .tick{display:block;background:#e0399b;border-color:#fff}
+button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;background:#241540;color:#c9b8e6;font-weight:500}
+.galleryHead .tools{display:flex;align-items:center;gap:8px}
+.selbar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px;background:rgba(30,17,52,.97);border:1px solid #4a3670;border-radius:16px;padding:10px;z-index:60}
+.selbar button{flex:1;padding:12px 6px;font-size:14px}
 </style>
 </head>
 <body>
@@ -90,10 +97,16 @@ a.link{display:flex;align-items:center;justify-content:center;text-decoration:no
     <button id="refresh" class="ghost">刷新</button>
     <button id="logout" class="ghost">退出</button>
   </div>
-  <div class="galleryHead"><span>相册</span><span id="count" class="muted"></span></div>
+  <div class="galleryHead"><span>相册</span><span class="tools"><span id="count" class="muted"></span><button id="selMode" class="mini">多选</button></span></div>
   <div id="grid" class="grid"></div>
   <div class="row"><button id="more" class="ghost hidden">加载更多</button></div>
 </section>
+
+<div id="selbar" class="selbar hidden">
+  <button id="selCancel" class="ghost">取消</button>
+  <button id="selDl" class="primary">下载</button>
+  <button id="selDel" class="danger">删除</button>
+</div>
 
 <div id="viewer" class="viewer hidden">
   <div class="viewerBar"><span id="vname">预览</span><button id="vclose" class="ghost">关闭</button></div>
@@ -111,6 +124,8 @@ var token = localStorage.getItem('rcam.token') || '';
 var items = [];
 var offset = 0;
 var total = 0;
+var selecting = false;
+var selected = {};
 var recStartAt = 0;
 var statusTimer = null;
 var recTimer = null;
@@ -304,13 +319,26 @@ function cell(it){
     d.style.fontSize = '26px';
   };
   d.appendChild(img);
+  var tick = document.createElement('div');
+  tick.className = 'tick';
+  tick.textContent = '✓';
+  d.appendChild(tick);
+  d.dataset.id = it.id;
   if (it.type === 'video') {
     var b = document.createElement('div');
     b.className = 'badge';
     b.textContent = it.durationMs ? (it.durationMs / 1000).toFixed(0) + 's' : '视频';
     d.appendChild(b);
   }
-  d.onclick = function(){ openViewer(it); };
+  d.onclick = function(){
+    if (selecting) {
+      if (selected[it.id]) delete selected[it.id]; else selected[it.id] = true;
+      d.classList.toggle('sel');
+      updateSelBar();
+      return;
+    }
+    openViewer(it);
+  };
   return d;
 }
 function openViewer(it){
@@ -339,6 +367,47 @@ function closeViewer(){
   el('vbody').innerHTML = '';
   el('viewer').classList.add('hidden');
 }
+function setSelecting(on){
+  selecting = on;
+  selected = {};
+  el('selMode').textContent = on ? '完成' : '多选';
+  el('selbar').classList.toggle('hidden', !on);
+  var nodes = el('grid').querySelectorAll('.cell');
+  for (var i = 0; i < nodes.length; i++) nodes[i].classList.remove('sel');
+  updateSelBar();
+}
+function updateSelBar(){
+  var n = Object.keys(selected).length;
+  el('selDl').textContent = n ? '下载 (' + n + ')' : '下载';
+  el('selDel').textContent = n ? '删除 (' + n + ')' : '删除';
+  el('selDl').disabled = n === 0;
+  el('selDel').disabled = n === 0;
+}
+function downloadSelected(){
+  var ids = Object.keys(selected);
+  if (!ids.length) return;
+  toast('打包下载 ' + ids.length + ' 项…');
+  location.href = mediaUrl('/api/v1/media.zip?ids=' + encodeURIComponent(ids.join(',')), true);
+}
+function deleteSelected(){
+  var ids = Object.keys(selected);
+  if (!ids.length) return;
+  if (!confirm('删除选中的 ' + ids.length + ' 项？删除后不可恢复')) return;
+  var failed = 0;
+  var chain = Promise.resolve();
+  ids.forEach(function(id){
+    chain = chain.then(function(){
+      return api('/api/v1/media/' + encodeURIComponent(id), {method: 'DELETE'})
+        .then(function(r){ if (!r.ok) failed++; })
+        .catch(function(){ failed++; });
+    });
+  });
+  chain.then(function(){
+    toast(failed ? '已删除，' + failed + ' 项失败' : '已删除 ' + ids.length + ' 项');
+    setSelecting(false);
+    loadMedia(true);
+  });
+}
 function deleteCurrent(){
   if (!currentId) return;
   if (!confirm('删除 ' + currentId + ' ？')) return;
@@ -359,6 +428,10 @@ el('more').onclick = function(){ loadMedia(false); };
 el('logout').onclick = logout;
 el('vclose').onclick = closeViewer;
 el('vdel').onclick = deleteCurrent;
+el('selMode').onclick = function(){ setSelecting(!selecting); };
+el('selCancel').onclick = function(){ setSelecting(false); };
+el('selDl').onclick = downloadSelected;
+el('selDel').onclick = deleteSelected;
 el('fps').onchange = function(){
   startPreview();
   api('/api/v1/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previewFps: parseInt(el('fps').value, 10)})});
