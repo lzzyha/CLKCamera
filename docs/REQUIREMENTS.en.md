@@ -48,7 +48,7 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 
 ### 4.2 Web console (`/ui`)
 
-1. Zero friction: entering by QR code or a tokenised link logs you in, and the address bar is cleaned afterwards.
+1. Zero friction: `http://IP:8765/ui` in any browser just works — no pairing code. The camera ships the page with its own credential, and the address bar is cleaned afterwards.
 2. Live preview, shutter, record, status (battery, recording).
 3. Album with multi-select, one-zip bulk download, bulk delete.
 4. Tapping a photo opens a viewer; swipe left/right for previous/next, show "n of total", auto-load the next page at the end.
@@ -79,6 +79,7 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 
 ## 6. Deliberate trade-offs
 
+- **No pairing code on the web console.** Opening `/ui` is the login: the camera hands the page its credential. The cost is that anyone on the same LAN who knows the address can open it, so the camera belongs on trusted networks. The PIN remains for WeChat binding and BLE auth.
 - **No "merged" QR code.** WeChat only accepts `rcam://pair`, the iOS camera only accepts the `WIFI:` scheme; they cannot share one code. So there are two: join Wi-Fi, bind device. Android phones can scan the Wi-Fi code too, but most only recognise it without joining — the reliable paths are WeChat's scanner or BLE inside the Mini Program.
 - **The hotspot password cannot be chosen.** Android's `startLocalOnlyHotspot` generates it randomly and exposes no setter; without root it cannot be changed. Pinning it to `88888888` would mean switching to a manually started system hotspot, i.e. turning it on by hand after every boot — rejected.
 - **No album in the Mini Program** (see 4.3.5).
@@ -88,7 +89,8 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 ## 7. Acceptance criteria (current build)
 
 - `/api/v1/status` returns `idle` within 2 seconds of a cold start; the screen shows the address and two status chips.
-- Entering the web console by QR or link logs in; multi-select download yields one zip; deleting also removes the system gallery copy.
+- Opening `/ui` in a browser logs in with no pairing prompt; preview, shutter and album all work.
+- Multi-select download yields one zip; deleting also removes the system gallery copy.
 - Pressing the shutter on the web page makes the camera screen flash, the shutter key bounce, and the label read "已拍照".
 - Binding one camera produces one row; re-binding from another phone does not duplicate it.
 - Returning to the Mini Program after 10 seconds in the background reconnects and re-enables the buttons; until then they are greyed out.

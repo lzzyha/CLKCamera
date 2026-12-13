@@ -80,13 +80,6 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
   </div>
 </header>
 
-<section id="login" class="card">
-  <div id="loginHint" class="hint">输入相机端屏幕上显示的 6 位配对码。手机需先连上相机热点，或在同一 Wi-Fi。</div>
-  <input id="pin" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off">
-  <div class="row"><button id="doLogin" class="primary">连接相机</button></div>
-  <div id="loginErr" class="err"></div>
-</section>
-
 <section id="main" class="hidden">
   <div class="live">
     <img id="live" alt="实时预览">
@@ -100,7 +93,6 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
   <div class="row small">
     <label>帧率 <select id="fps"><option>5</option><option selected>10</option><option>15</option><option>20</option></select></label>
     <button id="refresh" class="ghost">刷新</button>
-    <button id="logout" class="ghost">退出</button>
   </div>
   <div class="galleryHead"><span>相册</span><span class="tools"><span id="count" class="muted"></span><button id="selMode" class="mini">多选</button></span></div>
   <div id="grid" class="grid"></div>
@@ -125,14 +117,15 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
     private const val SCRIPT = """
 <script>
 var base = location.origin;
-var token = localStorage.getItem('rcam.token') || '';
+/* The camera injects its token when serving this page, so opening /ui is enough:
+   no pairing code to type on a desktop browser. Old ?t= / ?c= links still work. */
+var token = '__RCAM_TOKEN__';
+if (token.indexOf('__RCAM') === 0) token = '';
 var query = new URLSearchParams(location.search);
 var urlToken = query.get('t') || '';
-var urlPin = query.get('c') || '';
-if (urlToken) {
-  token = urlToken;
-  localStorage.setItem('rcam.token', token);
-}
+if (urlToken) token = urlToken;
+if (!token) token = localStorage.getItem('rcam.token') || '';
+if (token) localStorage.setItem('rcam.token', token);
 var items = [];
 var viewerIndex = -1;
 var offset = 0;
@@ -171,7 +164,6 @@ function mediaUrl(path, withToken){
 }
 
 function showMain(){
-  el('login').classList.add('hidden');
   el('main').classList.remove('hidden');
   el('pill').textContent = '已连接';
   el('pill').className = 'pill on';
@@ -180,6 +172,8 @@ function showMain(){
   statusTimer = setInterval(pollStatus, 2000);
   loadMedia(true);
 }
+/* A rotated token is the only way to land here: ask the camera for a fresh page,
+   which carries a fresh token. */
 function logout(){
   token = '';
   localStorage.removeItem('rcam.token');
@@ -187,12 +181,11 @@ function logout(){
   clearInterval(recTimer);
   stopPreview();
   el('live').removeAttribute('src');
-  el('main').classList.add('hidden');
-  el('login').classList.remove('hidden');
   el('pill').textContent = '未连接';
   el('pill').className = 'pill off';
-  el('grid').innerHTML = '';
   el('recBadge').classList.add('hidden');
+  toast('连接已失效，正在重新连接…');
+  setTimeout(function(){ location.reload(); }, 800);
 }
 var previewTimer = null;
 function previewInterval(){
@@ -226,46 +219,6 @@ function loadPreview(){
 function cleanUrl(){
   // 地址栏里的配对码/token 用完就抹掉，避免书签或截图泄露
   try { history.replaceState(null, '', location.pathname); } catch (e) {}
-}
-function login(pinOverride, auto){
-  var fromUrl = typeof pinOverride === 'string';
-  var pin = fromUrl ? pinOverride : el('pin').value.trim();
-  if (!fromUrl && !/^[0-9]{6}$/.test(pin)) { el('loginErr').textContent = '请输入 6 位数字配对码'; return; }
-  el('doLogin').disabled = true;
-  fetch(base + '/api/v1/pair', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({pin: pin})
-  }).then(function(r){
-    return r.json().then(function(j){ return {ok: r.ok, j: j}; });
-  }).then(function(x){
-    el('doLogin').disabled = false;
-    if (!x.ok) {
-      var code = x.j && x.j.error ? x.j.error.code : '';
-      if (auto) {
-        el('pin').style.display = '';
-        el('doLogin').style.display = '';
-        el('loginHint').textContent = '二维码里的配对码已经用过或过期了，重扫一下相机屏幕上最新的网页码。';
-        el('loginErr').textContent = '';
-        el('pin').focus();
-      } else {
-        el('loginErr').textContent = code === 'rate_limited' ? '尝试次数过多，等一分钟再试' : '配对码不正确';
-      }
-      return;
-    }
-    token = x.j.token;
-    localStorage.setItem('rcam.token', token);
-    el('pin').value = '';
-    el('loginErr').textContent = '';
-    cleanUrl();
-    showMain();
-  }).catch(function(){
-    el('doLogin').disabled = false;
-    if (auto) {
-      el('loginHint').textContent = '连不上相机，确认手机已连上相机热点或同一 Wi-Fi。';
-    }
-    el('loginErr').textContent = '连不上相机，先确认手机已连上相机热点';
-  });
 }
 function pollStatus(){
   api('/api/v1/status').then(function(r){ return r.json(); }).then(function(s){
@@ -486,13 +439,10 @@ function deleteCurrent(){
   }).catch(function(){ toast('删除失败'); });
 }
 
-el('doLogin').onclick = login;
-el('pin').addEventListener('keydown', function(e){ if (e.key === 'Enter') login(); });
 el('shoot').onclick = shoot;
 el('recBtn').onclick = toggleRecord;
 el('refresh').onclick = function(){ loadMedia(true); };
 el('more').onclick = function(){ loadMedia(false); };
-el('logout').onclick = logout;
 el('vclose').onclick = closeViewer;
 el('vdel').onclick = deleteCurrent;
 (function(){
@@ -529,18 +479,8 @@ el('fps').onchange = function(){
   api('/api/v1/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previewFps: parseInt(el('fps').value, 10)})});
 };
 
-if (token) {
-  cleanUrl();
-  showMain();
-} else if (urlPin) {
-  // 扫相机屏幕上的网页码：码里带着配对码，直接连，不用手输
-  el('pin').style.display = 'none';
-  el('doLogin').style.display = 'none';
-  el('loginHint').textContent = '正在连接相机…';
-  login(urlPin, true);
-} else {
-  el('pin').focus();
-}
+cleanUrl();
+if (token) showMain();
 </script>
 </body>
 </html>

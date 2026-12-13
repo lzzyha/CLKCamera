@@ -85,7 +85,7 @@ When a remote pressed the shutter, nothing moved on the camera screen, so anyone
 ## 3. Web console (`/ui`)
 
 - One page, no framework, no build step, assembled as a string by `WebUiPage`. The camera side should not need a Node toolchain, and it must work offline.
-- Login with `?c=<pin>` or `?t=<token>`, then the address bar is cleaned. Manual PIN entry still works.
+- Login: no pairing code any more. When serving `/ui`, the camera substitutes `__RCAM_TOKEN__` with its current token, so the browser is authenticated on load and the address bar is cleaned. Old `?c=<pin>` / `?t=<token>` links still work. The trade-off: anyone on the same LAN who can open that address can control the camera — part of the "trusted network" assumption.
 - Album: grid plus "Select", chosen items outlined in magenta with a check ring, and a bar with "Cancel / Download (n) / Delete (n)". Download is one zip; delete uses `DELETE`.
 - Viewer: swipe left/right for previous/next (horizontal travel >45px and clearly larger than vertical, so vertical scrolling still works; video pages are exempt), header shows "file name + n of total", desktop supports ← → Esc, reaching the loaded end fetches the next page and preloads one image on each side.
 - Status: `/status` every 2 seconds; the chip in the header reflects whether the BLE remote is attached — this is how the web page knows the Mini Program is still online.
@@ -182,7 +182,7 @@ Field-level detail is in [PROTOCOL.md](PROTOCOL.md) section 6.
 1. **First shot after a force-stop can time out.** If the process is killed abruptly, the camera HAL occasionally ends up half-dead: `takePicture` never calls back and the request fails after 20 seconds with "photo capture timed out". Restarting the app recovers. A "rebuild the camera session after a timeout" fallback is planned.
 2. No preview while recording (device limitation).
 3. Background survival depends on the OEM ROM; for long sessions keep it charging and disable battery optimisation.
-4. Plain HTTP: trusted networks only.
+4. Plain HTTP, and the web console logs in on open: trusted networks only.
 5. The hotspot password cannot be customised (system API, no root).
 6. Package `com.lzzyha.rcam` still differs from the display name "CLK相机" — historical.
 

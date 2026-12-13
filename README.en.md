@@ -17,7 +17,7 @@ There is nothing remote-specific in the camera: any HTTP client can drive it (se
 - **Photo / video.** `ImageCapture` and `VideoCapture` (FHD default; HD/UHD/SD available). Recording runs on its own `rcam-video` thread, so stop-to-ready is about 0.2–0.4s.
 - **Remote shutter feedback.** A shutter from any source makes the camera screen flash white, bounce the shutter key and show "已拍照".
 - **Album.** List, thumbnails, original download (Range supported), delete; deleting also removes the system-gallery copy. Shots are published to the system album "CLK相机".
-- **Web console.** `http://IP:8765/ui`, logged in by QR or tokenised link; multi-select zip download, bulk delete, swipeable viewer with preloading.
+- **Web console.** `http://IP:8765/ui`, works as soon as it is opened — no pairing code; multi-select zip download, bulk delete, swipeable viewer with preloading.
 - **BLE control.** A built-in GATT peripheral (service `7A1C0001-…`) lets the Mini Program pair, shoot, record and read album metadata; media still travels over HTTP.
 - **Pairing.** One scan binds the device and returns a long-lived token (rotatable, revocable); wrong PINs are rate-limited.
 - **Visible state.** Two translucent chips on the preview show remote and web presence (green dot when connected); settings shows BLE state and remote count.
@@ -47,7 +47,7 @@ The debug build uses the default debug key and installs directly; configure a re
 
 1. Grant camera, notifications and "nearby devices" (needed for the hotspot on Android 13+) on first launch.
 2. The service starts by itself. The screen shows the address, two status chips and two QR codes (top: join camera Wi-Fi; bottom: bind with WeChat).
-3. Web: join the camera hotspot (or the same Wi-Fi), open `http://IP:8765/ui`.
+3. Web: join the camera hotspot (or the same Wi-Fi) and open `http://IP:8765/ui`; no pairing code needed.
 4. Mini Program: scan the lower QR code to bind, then tap Connect to shoot; use "copy web address" for the live view.
 5. Settings (gear, top right) has switches for service, hotspot and start-on-boot.
 

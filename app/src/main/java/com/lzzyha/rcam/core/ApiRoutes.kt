@@ -51,7 +51,9 @@ class ApiRoutes(
                     "Cache-Control" to "no-store",
                     "X-Content-Type-Options" to "nosniff",
                 ),
-                WebUiPage.html.toByteArray(Charsets.UTF_8),
+                // Opening /ui on the LAN is the login: the page ships with the token
+                // baked in, so a desktop browser no longer asks for a pairing code.
+                WebUiPage.html.replace("__RCAM_TOKEN__", auth.currentToken()).toByteArray(Charsets.UTF_8),
             )
         }
 
