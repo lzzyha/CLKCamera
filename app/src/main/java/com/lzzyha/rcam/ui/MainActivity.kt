@@ -356,6 +356,27 @@ class MainActivity : ComponentActivity() {
         return layer
     }
 
+    /** 预览页状态行的「● 遥控器：… · ● 网页端：…」，已连接用绿点、未连接用灰点。 */
+    private fun linkStatus(): CharSequence {
+        val remoteOn = NodeState.remoteCount.value > 0
+        val webOn = WebPresence.active()
+        val sb = android.text.SpannableStringBuilder()
+        appendLink(sb, "遥控器", remoteOn)
+        sb.append("  ·  ")
+        appendLink(sb, "网页端", webOn)
+        return sb
+    }
+
+    private fun appendLink(sb: android.text.SpannableStringBuilder, label: String, on: Boolean) {
+        val start = sb.length
+        sb.append("● ")
+        sb.setSpan(
+            android.text.style.ForegroundColorSpan(if (on) 0xFF34D07A.toInt() else 0xFF7E7391.toInt()),
+            start, start + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        sb.append(label).append(if (on) "：已连接" else "：未连接")
+    }
+
     /** Rebuilds the 0.5x/1x/3x pills from the camera's actual zoom range. */
     private fun refreshZoomChips() {
         val service = CameraServerService.current ?: return
@@ -528,7 +549,7 @@ class MainActivity : ComponentActivity() {
             NodeState.starting.value -> "正在启动…"
             else -> "服务未启动"
         }
-        linkView.text = "遥控器：${if (NodeState.remoteCount.value > 0) "已连接" else "未连接"} · 网页端：${if (WebPresence.active()) "已连接" else "未连接"}"
+        linkView.text = linkStatus()
         if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
             previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
         }
