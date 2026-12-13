@@ -368,13 +368,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun appendLink(sb: android.text.SpannableStringBuilder, label: String, on: Boolean) {
+        sb.append(label).append("：")
         val start = sb.length
         sb.append("● ")
         sb.setSpan(
             android.text.style.ForegroundColorSpan(if (on) 0xFF34D07A.toInt() else 0xFF7E7391.toInt()),
             start, start + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
         )
-        sb.append(label).append(if (on) "：已连接" else "：未连接")
+        sb.append(if (on) "已连接" else "未连接")
     }
 
     /** Rebuilds the 0.5x/1x/3x pills from the camera's actual zoom range. */
