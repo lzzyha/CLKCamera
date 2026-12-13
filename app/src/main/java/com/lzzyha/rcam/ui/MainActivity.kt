@@ -13,7 +13,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -31,6 +30,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.lzzyha.rcam.R
 import com.lzzyha.rcam.core.MediaEntry
+import com.lzzyha.rcam.core.WebPresence
 import com.lzzyha.rcam.node.GalleryPublisher
 import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.Prefs
@@ -65,22 +65,20 @@ class MainActivity : ComponentActivity() {
     private lateinit var galleryThumb: ImageView
     private lateinit var zoomRow: LinearLayout
 
-    private lateinit var pinView: TextView
     private lateinit var addressView: TextView
+    private lateinit var linkView: TextView
     private lateinit var hotspotView: TextView
     private lateinit var bleView: TextView
     private lateinit var errorView: TextView
     private lateinit var qrPair: ImageView
-    private lateinit var qrWeb: ImageView
     private lateinit var qrWifi: ImageView
     private lateinit var wifiCaption: TextView
-    private lateinit var startButton: Button
-    private lateinit var stopButton: Button
+    private lateinit var serviceSwitch: Switch
+    private lateinit var hotspotSwitch: Switch
     private lateinit var bootSwitch: Switch
 
     private val prefs by lazy { Prefs(this) }
     private var lastPairPayload = ""
-    private var lastWebPayload = ""
     private var lastWifiPayload = ""
     private var capturing = false
     private var previewAttached = false
@@ -169,7 +167,19 @@ class MainActivity : ComponentActivity() {
             )
         }
         statusView = text("正在启动…", 13f, true, Gravity.START).apply { setTextColor(Color.WHITE) }
-        top.addView(statusView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        linkView = text("遥控器：未连接 · 网页端：未连接", 11f, false, Gravity.START).apply {
+            setTextColor(0xCCFFFFFF.toInt())
+        }
+        val statusColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            addView(linkView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) })
+        }
+        top.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
@@ -182,7 +192,7 @@ class MainActivity : ComponentActivity() {
         val torchParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
         top.addView(torchButton, torchParams)
 
-        val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.REMOTE; tint = Color.WHITE }
+        val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.GEAR; tint = Color.WHITE }
         val remoteButton = FrameLayout(this).apply {
             background = ovalBg(0x1FFFFFFF)
             setOnClickListener { showInfo(true) }
@@ -403,12 +413,10 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
-        qrPair = qrTile(140)
-        qrWeb = qrTile(140)
-        row.addView(qrPair, LinearLayout.LayoutParams(dp(140), dp(140)).apply { rightMargin = dp(10) })
-        row.addView(qrWeb, LinearLayout.LayoutParams(dp(140), dp(140)))
+        qrPair = qrTile(160)
+        row.addView(qrPair, LinearLayout.LayoutParams(dp(160), dp(160)))
         box.addView(row)
-        box.addView(text("左：小程序配对　右：Safari 网页控制", 12f, false, Gravity.CENTER))
+        box.addView(text("扫这个二维码绑定小程序（CLK相机）", 12f, false, Gravity.CENTER))
 
         box.addView(space(8))
         qrWifi = qrTile(160).apply { visibility = View.GONE }
@@ -417,14 +425,7 @@ class MainActivity : ComponentActivity() {
         wifiCaption = text("", 12f, false, Gravity.CENTER).apply { visibility = View.GONE }
         box.addView(wifiCaption)
 
-        box.addView(space(8))
-        box.addView(text("配对码", 12f, false, Gravity.CENTER))
-        pinView = text("------", 36f, true, Gravity.CENTER).apply {
-            letterSpacing = 0.22f
-            setTextIsSelectable(true)
-        }
-        box.addView(pinView)
-        box.addView(space(6))
+        box.addView(space(10))
 
         addressView = text("地址 -", 14f, false, Gravity.CENTER)
         box.addView(addressView)
@@ -432,65 +433,40 @@ class MainActivity : ComponentActivity() {
         box.addView(hotspotView)
         bleView = text("蓝牙控制：未开启", 12f, false, Gravity.CENTER)
         box.addView(bleView)
-        box.addView(space(14))
+        box.addView(space(18))
 
-        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        startButton = Button(this).apply {
-            text = "启动服务"
-            setOnClickListener { ensurePermissionsAndStart() }
+        box.addView(text("服务", 12f, true, Gravity.START).apply { setTextColor(0xFFA496BD.toInt()) })
+        serviceSwitch = settingSwitch("相机服务运行", NodeState.running.value) { on ->
+            if (on == NodeState.running.value) return@settingSwitch
+            if (on) ensurePermissionsAndStart() else CameraServerService.stop(this@MainActivity)
         }
-        stopButton = Button(this).apply {
-            text = "停止服务"
-            setOnClickListener { CameraServerService.stop(this@MainActivity) }
+        box.addView(serviceSwitch)
+        hotspotSwitch = settingSwitch("开启热点", NodeState.hotspotOn.value) { on ->
+            if (on == NodeState.hotspotOn.value) return@settingSwitch
+            CameraServerService.hotspot(this@MainActivity, on)
         }
-        row1.addView(startButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row1.addView(stopButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(row1)
-
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(Button(this).apply {
-            text = "刷新配对码"
-            setOnClickListener {
-                if (NodeState.running.value) {
-                    CameraServerService.refreshPin(this@MainActivity)
-                    toast("配对码已刷新，需要在手机上重新输入")
-                } else {
-                    toast("请先启动服务")
-                }
-            }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row2.addView(Button(this).apply {
-            text = "开/关热点"
-            setOnClickListener {
-                CameraServerService.hotspot(this@MainActivity, !NodeState.hotspotOn.value)
-            }
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(row2)
-
-        box.addView(space(10))
-        bootSwitch = Switch(this).apply {
-            text = "开机自动启动服务"
-            isChecked = prefs.bootStart()
-            setOnCheckedChangeListener { _, checked -> prefs.setBootStart(checked) }
-        }
+        box.addView(hotspotSwitch)
+        bootSwitch = settingSwitch("开机自动启动服务", prefs.bootStart()) { on -> prefs.setBootStart(on) }
         box.addView(bootSwitch)
 
-        box.addView(Button(this).apply {
-            text = "允许开机自启（悬浮窗权限）"
-            setOnClickListener { requestOverlayPermission() }
+        box.addView(space(14))
+        box.addView(text("权限与工具", 12f, true, Gravity.START).apply { setTextColor(0xFFA496BD.toInt()) })
+        box.addView(settingsButton("刷新配对码") {
+            if (NodeState.running.value) {
+                CameraServerService.refreshPin(this@MainActivity)
+                toast("配对码已刷新，旧二维码需重新扫描")
+            } else {
+                toast("请先启动服务")
+            }
         })
-
-        box.addView(Button(this).apply {
-            text = "允许后台常驻（忽略电池优化）"
-            setOnClickListener { requestBatteryExemption() }
-        })
-
-        box.addView(space(8))
+        box.addView(settingsButton("允许开机自启（悬浮窗权限）") { requestOverlayPermission() })
+        box.addView(settingsButton("允许后台常驻（忽略电池优化）") { requestBatteryExemption() })
+        box.addView(space(10))
         errorView = text("", 12f, false, Gravity.CENTER).apply { setTextColor(0xFFE53935.toInt()) }
         box.addView(errorView)
 
         box.addView(text(
-            "使用说明：\n1. 让手机连上本机热点，或两台设备连同一 Wi-Fi。\n2. iOS 用「相机」扫上面的 Wi-Fi 码可直接入网，再扫网页码打开控制页。\n3. 小程序只需配对一次，之后会自动记住。\n4. 相机被本应用独占，拍摄时不要再开系统相机。",
+            "使用说明：\n1. 让手机连上本机热点，或两台设备连同一 Wi-Fi。\n2. 小程序扫上面的二维码即可绑定，网页端直接打开下面的网址（带 ?c= 自动登录）。\n3. 小程序只需配对一次，之后会自动重连。\n4. 相机被本应用独占，拍摄时不要再开系统相机。",
             12f,
             false,
             Gravity.START,
@@ -513,12 +489,17 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.hotspotOn.collect { render() } }
                 launch { NodeState.ips.collect { render() } }
                 launch { NodeState.qr.collect { render() } }
-                launch { NodeState.qrWeb.collect { render() } }
                 launch { NodeState.qrWifi.collect { render() } }
                 launch { NodeState.error.collect { render() } }
                 launch { NodeState.bleOn.collect { render() } }
                 launch { NodeState.bleError.collect { render() } }
                 launch { NodeState.remoteCount.collect { render() } }
+                launch {
+                    while (true) {
+                        kotlinx.coroutines.delay(3000)
+                        if (infoLayer.visibility == View.VISIBLE) render()
+                    }
+                }
                 launch { NodeState.recording.collect { render(); renderRecording() } }
                 launch { NodeState.recordingSaving.collect { render(); renderRecording() } }
             }
@@ -547,8 +528,7 @@ class MainActivity : ComponentActivity() {
             NodeState.starting.value -> "正在启动…"
             else -> "服务未启动"
         }
-        pinView.text = NodeState.pin.value
-        // Zoom capsules only make sense once the camera is bound and the range is known.
+        linkView.text = "遥控器：${if (NodeState.remoteCount.value > 0) "已连接" else "未连接"} · 网页端：${if (WebPresence.active()) "已连接" else "未连接"}"
         if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
             previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
         }
@@ -574,13 +554,13 @@ class MainActivity : ComponentActivity() {
         }
         errorView.text = NodeState.error.value
         errorView.visibility = if (NodeState.error.value.isBlank()) View.GONE else View.VISIBLE
-        startButton.isEnabled = !running && !NodeState.starting.value
-        stopButton.isEnabled = running || NodeState.starting.value
+        serviceSwitch.isChecked = running
+        serviceSwitch.isEnabled = !NodeState.starting.value
+        hotspotSwitch.isChecked = NodeState.hotspotOn.value
         torchButton.visibility = if (CameraServerService.current?.hasFlash() == true) View.VISIBLE else View.GONE
         renderRecording()
 
         setQr(qrPair, NodeState.qr.value, lastPairPayload) { lastPairPayload = it }
-        setQr(qrWeb, NodeState.qrWeb.value, lastWebPayload) { lastWebPayload = it }
         val wifi = NodeState.qrWifi.value
         if (wifi.isBlank()) {
             qrWifi.visibility = View.GONE
@@ -882,8 +862,40 @@ class MainActivity : ComponentActivity() {
             setPadding(0, dp(4), 0, dp(4))
         }
 
-    private fun pill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+    /** 设置页的开关行：整行可点，右侧是系统 Switch。 */
+    private fun settingSwitch(label: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch =
+        Switch(this).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(0xFFF2F0F5.toInt())
+            isChecked = checked
+            setPadding(0, dp(6), 0, dp(6))
+            setOnCheckedChangeListener { _, value -> onChanged(value) }
+        }
+
+    /** 设置页的整宽按钮：48dp 高、圆角、带水波纹，比默认灰色 Button 更符合触屏观感。 */
+    private fun settingsButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setTextColor(0xFFE9E1F7.toInt())
+        gravity = Gravity.CENTER
+        background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(0xFF2A2140.toInt())
+        }
+        foreground = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x33FFFFFF),
+            null,
+            GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.WHITE) },
+        )
+        isClickable = true
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48),
+        ).apply { topMargin = dp(8) }
+    }
+
+    private fun pill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {        text = label
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER

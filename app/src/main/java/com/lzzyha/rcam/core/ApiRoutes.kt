@@ -43,6 +43,7 @@ class ApiRoutes(
 
         // Mobile web UI: no app, no signature, no developer account needed.
         router.get("/ui") { _, _ ->
+            WebPresence.mark()
             HttpResponse(
                 200,
                 linkedMapOf(
@@ -129,6 +130,7 @@ class ApiRoutes(
 
         router.get("/api/v1/status") { req, _ ->
             authed(req) {
+                WebPresence.mark()
                 val s = backend.status()
                 HttpResponse.json(200, Json.obj(
                     "state" to s.state,

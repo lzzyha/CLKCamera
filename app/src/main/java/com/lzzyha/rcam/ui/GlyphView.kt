@@ -16,7 +16,7 @@ import kotlin.math.sin
  */
 class GlyphView(context: Context) : View(context) {
 
-    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE }
+    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR }
 
     var kind: Kind = Kind.SHUTTER
         set(value) {
@@ -77,7 +77,27 @@ class GlyphView(context: Context) : View(context) {
             Kind.FLASH -> drawBolt(canvas, cx, cy, r)
 
             Kind.REMOTE -> drawRemote(canvas, cx, cy, r)
+
+            Kind.GEAR -> drawGear(canvas, cx, cy, r)
         }
+    }
+
+    /** Android-style settings gear: teeth around a thick ring with a hollow centre. */
+    private fun drawGear(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        val outer = r * 0.56f
+        val toothW = r * 0.34f
+        val toothH = r * 0.40f
+        solid.color = tint
+        for (i in 0 until 8) {
+            canvas.save()
+            canvas.rotate((i * 45).toFloat(), cx, cy)
+            rect.set(cx - toothW / 2f, cy - outer - toothH * 0.42f, cx + toothW / 2f, cy - outer + toothH * 0.52f)
+            canvas.drawRoundRect(rect, toothW * 0.18f, toothW * 0.18f, solid)
+            canvas.restore()
+        }
+        ring.color = tint
+        ring.strokeWidth = r * 0.32f
+        canvas.drawCircle(cx, cy, outer - r * 0.16f, ring)
     }
 
     /** Circular arrow: the stroke carries the motion, a small triangle marks the tip. */

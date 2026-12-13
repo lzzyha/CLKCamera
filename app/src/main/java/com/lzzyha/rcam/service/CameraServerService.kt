@@ -273,20 +273,33 @@ class CameraServerService : LifecycleService() {
         )
         notificationManager().notify(NOTIFICATION_ID, notification)
         val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            mask
+            // 只声明 camera 类型：开机自启时 microphone 类型会被系统拒绝（要求前台eligibility），
+            // 而录像配音默认关闭，录音权限有就够用。
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else {
             0
         }
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
+            clearForegroundError()
         } catch (e: Exception) {
             Log.e(TAG, "startForeground failed: ${e.message}")
-            NodeState.error.value = "前台服务启动失败：${e.message}"
+            // Android 15+ 对 microphone 类型要求很严，退回纯 camera 类型再来一次
+            val retry = runCatching {
+                ServiceCompat.startForeground(
+                    this, NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+                )
+            }
+            if (retry.isSuccess) {
+                clearForegroundError()
+            } else {
+                NodeState.error.value = "前台服务启动失败：${e.message}"
+            }
         }
+    }
+
+    private fun clearForegroundError() {
+        if (NodeState.error.value.startsWith("前台服务启动失败")) NodeState.error.value = ""
     }
 
     private fun notificationManager() = NotificationManagerCompat.from(this)
@@ -313,21 +326,35 @@ class CameraServerService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        runCatching { server?.stop() }
-        runCatching { nsd?.stop() }
-        runCatching { ble?.stop() }
-        NodeState.bleOn.value = false
-        runCatching { backend?.cameraState()?.shutdown() }
-        runCatching { backend?.stopHotspot() }
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
+        // 关闭 HTTP / 相机 / 热点都可能卡住主线程（点开关关服务时曾触发 ANR），放到后台线程拆。
+        val http = server
+        val mdns = nsd
+        val bleServer = ble
+        val node = backend
+        server = null
+        nsd = null
+        ble = null
+        backend = null
         started = false
         NodeState.running.value = false
         NodeState.recording.value = false
+        NodeState.recordingSaving.value = false
+        NodeState.bleOn.value = false
+        NodeState.remoteCount.value = 0
+        NodeState.remoteOn.value = false
         if (current === this) current = null
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
+        Thread({
+            runCatching { http?.stop() }
+            runCatching { mdns?.stop() }
+            runCatching { bleServer?.stop() }
+            runCatching { node?.cameraState()?.shutdown() }
+            runCatching { node?.stopHotspot() }
+        }, "rcam-teardown").start()
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
     }
 
     companion object {
