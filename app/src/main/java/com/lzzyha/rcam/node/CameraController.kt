@@ -9,8 +9,10 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Size
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -54,6 +56,7 @@ class CameraController(
         Thread(r, "rcam-camera").apply { isDaemon = true }
     }
     private val mainExecutor = ContextCompat.getMainExecutor(context)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     @Volatile
     var settings: NodeSettings = NodeSettings()
@@ -88,7 +91,7 @@ class CameraController(
         recording?.close()
         recording = null
         isRecording = false
-        provider?.unbindAll()
+        onMain { provider?.unbindAll() }
         provider = null
         imageAnalysis = null
         imageCapture = null
@@ -142,8 +145,10 @@ class CameraController(
             .build()
         val video = VideoCapture.withOutput(recorder)
 
-        cameraProvider.unbindAll()
-        cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), video)
+        onMain {
+            cameraProvider.unbindAll()
+            cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), video)
+        }
         videoCapture = video
         imageAnalysis = null
         imageCapture = null
@@ -188,9 +193,31 @@ class CameraController(
         return created
     }
 
+    /**
+     * Some tablets (e.g. Lenovo TB322FC on Android 16) do not report LENS_FACING in camera
+     * characteristics, which makes CameraX reject DEFAULT_BACK_CAMERA. Pick the concrete
+     * CameraInfo instead and match it with a CameraFilter, so binding never depends on
+     * lens-facing metadata.
+     */
     private fun selector(cameraProvider: ProcessCameraProvider): CameraSelector {
-        val back = CameraSelector.DEFAULT_BACK_CAMERA
-        return if (cameraProvider.hasCamera(back)) back else CameraSelector.DEFAULT_FRONT_CAMERA
+        val infos = runCatching { cameraProvider.availableCameraInfos }.getOrDefault(emptyList())
+        val back = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_BACK }
+        val front = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_FRONT }
+        val chosen = back ?: front ?: infos.firstOrNull()
+            ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        return CameraSelector.Builder()
+            .addCameraFilter { candidates -> candidates.filter { it == chosen } }
+            .build()
+    }
+
+    private fun facing(info: CameraInfo): Int? = runCatching { info.lensFacing }.getOrNull()
+
+    private fun buildAnalysis(width: Int, height: Int): ImageAnalysis {
+        val analysis = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+        runCatching { analysis.setTargetResolution(Size(width, height)) }
+        return analysis.build().also { it.setAnalyzer(cameraExecutor) { image -> analyze(image) } }
     }
 
     private fun bindIdle() {
@@ -198,23 +225,44 @@ class CameraController(
         val width = settings.previewWidth.coerceIn(480, 1920)
         val height = (width * 3) / 4
 
-        val analysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .setTargetResolution(Size(width, height))
-            .build()
-        analysis.setAnalyzer(cameraExecutor) { image -> analyze(image) }
-
         val capture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(settings.photoQuality)
             .build()
 
-        cameraProvider.unbindAll()
-        cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), analysis, capture)
-        imageAnalysis = analysis
+        val analysis = buildAnalysis(width, height)
+
+        // CameraX requires bind/unbind on the main thread.
+        val bound = runCatching {
+            onMain {
+                val cameraSelector = selector(cameraProvider)
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, analysis, capture)
+            }
+        }.isSuccess || runCatching {
+            onMain {
+                val cameraSelector = selector(cameraProvider)
+                cameraProvider.unbindAll()
+                // Retry without a requested resolution when the size is unsupported.
+                val fallbackAnalysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .build()
+                fallbackAnalysis.setAnalyzer(cameraExecutor) { image -> analyze(image) }
+                cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, fallbackAnalysis, capture)
+                imageAnalysis = fallbackAnalysis
+            }
+        }.isSuccess
+
+        if (!bound) {
+            lastError = "无法绑定相机（设备不支持所需用例）"
+            errorSink(lastError)
+            return
+        }
+        if (imageAnalysis == null) imageAnalysis = analysis
         imageCapture = capture
         videoCapture = null
+        lastError = ""
     }
 
     private fun analyze(image: ImageProxy) {
@@ -317,6 +365,27 @@ class CameraController(
             if (cause is RuntimeException) throw cause
             throw IllegalStateException(cause?.message ?: "camera operation failed", cause)
         }
+    }
+
+    /** Runs [block] on the main thread and waits for the result, as CameraX binding requires. */
+    private fun <T> onMain(block: () -> T): T {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        var value: T? = null
+        var failure: Throwable? = null
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                value = block()
+            } catch (t: Throwable) {
+                failure = t
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(30, TimeUnit.SECONDS)) throw IllegalStateException("main thread timeout")
+        failure?.let { throw it }
+        @Suppress("UNCHECKED_CAST")
+        return value as T
     }
 
     companion object {
