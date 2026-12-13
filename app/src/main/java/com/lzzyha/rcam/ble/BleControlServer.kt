@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.lzzyha.rcam.node.NodeState
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
@@ -130,6 +131,7 @@ class BleControlServer(
         eventChar = null
         notifyEnabled.clear()
         sessions.clear()
+        publishRemote()
         runCatching { worker.shutdownNow() }
         isRunning = false
     }
@@ -181,6 +183,7 @@ class BleControlServer(
                 notifyEnabled.remove(device.address)
                 Log.i(TAG, "central disconnected ${device.address}")
             }
+            publishRemote()
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
@@ -270,6 +273,14 @@ class BleControlServer(
             runCatching { Thread.sleep(120) }
             runCatching { gattServer?.cancelConnection(device) }
         }
+        publishRemote()
+    }
+
+    /** 把「已授权的遥控端数量」同步到全局状态，网页端和本机界面都能显示。 */
+    private fun publishRemote() {
+        val n = sessions.values.count { it.authorized }
+        NodeState.remoteCount.value = n
+        NodeState.remoteOn.value = n > 0
     }
 
     private fun notifyLine(device: BluetoothDevice, line: String) {

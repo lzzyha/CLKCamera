@@ -28,6 +28,8 @@ header{display:flex;align-items:center;justify-content:space-between;padding:14p
 .pill{font-size:12px;padding:4px 10px;border-radius:999px;background:#3a2a52;color:#c9b8e6}
 .pill.on{background:#1d4d3a;color:#7ff0b2}
 .pill.off{background:#4a1f30;color:#ff9bb5}
+.pill.idle{background:#241540;color:#8d7fa8}
+.pills{display:flex;align-items:center;gap:6px}
 .card{background:#1b1030;border:1px solid #2c1c49;border-radius:16px;padding:16px;margin-bottom:14px}
 .hint{font-size:12px;color:#a496bd;margin-bottom:10px}
 input,select,button,a.link{font:inherit}
@@ -72,7 +74,10 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
 <body>
 <header>
   <div class="title">CLK遥控相机</div>
-  <div id="pill" class="pill off">未连接</div>
+  <div class="pills">
+    <div id="remotePill" class="pill idle">遥控器未连接</div>
+    <div id="pill" class="pill off">未连接</div>
+  </div>
 </header>
 
 <section id="login" class="card">
@@ -281,6 +286,9 @@ function pollStatus(){
     parts.push(rec ? '正在录像' : '待机');
     if (s.lastError) parts.push(s.lastError);
     el('stat').textContent = parts.join(' · ');
+    var rc = s.remoteCount || 0;
+    el('remotePill').textContent = rc > 0 ? '遥控器已连接' : '遥控器未连接';
+    el('remotePill').className = 'pill ' + (rc > 0 ? 'on' : 'idle');
   }).catch(function(){});
 }
 function tickRec(){

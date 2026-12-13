@@ -64,6 +64,8 @@ data class StatusInfo(
     val storageFreeBytes: Long = 0,
     val previewFrames: Long = 0,
     val lastError: String = "",
+    /** 已授权的 BLE 遥控端（小程序）数量。 */
+    val remoteCount: Int = 0,
 )
 
 data class DeviceInfo(

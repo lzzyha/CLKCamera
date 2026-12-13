@@ -25,4 +25,8 @@ object NodeState {
     val recordingSaving = MutableStateFlow(false)
     val bleOn = MutableStateFlow(false)
     val bleError = MutableStateFlow("")
+
+    /** 已通过 AUTH 的 BLE 遥控端（小程序）数量。 */
+    val remoteCount = MutableStateFlow(0)
+    val remoteOn = MutableStateFlow(false)
 }

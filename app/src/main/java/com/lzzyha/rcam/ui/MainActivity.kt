@@ -518,6 +518,7 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.error.collect { render() } }
                 launch { NodeState.bleOn.collect { render() } }
                 launch { NodeState.bleError.collect { render() } }
+                launch { NodeState.remoteCount.collect { render() } }
                 launch { NodeState.recording.collect { render(); renderRecording() } }
                 launch { NodeState.recordingSaving.collect { render(); renderRecording() } }
             }
@@ -563,7 +564,11 @@ class MainActivity : ComponentActivity() {
             "热点未开启（可与手机连同一 Wi-Fi）"
         }
         bleView.text = if (NodeState.bleOn.value) {
-            "蓝牙控制：已开启（小程序可搜索到本机）"
+            if (NodeState.remoteCount.value > 0) {
+                "蓝牙控制：已开启 · 遥控器已连接（${NodeState.remoteCount.value}）"
+            } else {
+                "蓝牙控制：已开启 · 等待遥控器连接"
+            }
         } else {
             "蓝牙控制：未开启 " + NodeState.bleError.value
         }

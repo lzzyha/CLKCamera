@@ -137,6 +137,7 @@ class ApiRoutes(
                     "storageFreeBytes" to s.storageFreeBytes,
                     "previewFrames" to s.previewFrames,
                     "lastError" to s.lastError,
+                    "remoteCount" to s.remoteCount,
                 ))
             }
         }

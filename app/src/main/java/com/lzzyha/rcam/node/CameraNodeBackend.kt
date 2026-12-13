@@ -111,6 +111,7 @@ class CameraNodeBackend(
             storageFreeBytes = storageFreeBytes(),
             previewFrames = frameCounter.get(),
             lastError = controller?.lastError ?: NodeState.error.value,
+            remoteCount = NodeState.remoteCount.value,
         )
     }
 
