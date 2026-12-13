@@ -120,6 +120,8 @@ class CameraNodeBackend(
     override fun capturePhoto(): MediaEntry {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
         if (controller.isRecording) throw IllegalStateException("cannot take a photo while recording")
+        // Tell the on-device preview to flash, whoever pressed the shutter.
+        NodeState.photoTick.value = NodeState.photoTick.value + 1
         val file = media.newPhotoFile()
         controller.capturePhoto(file)
         media.refresh()

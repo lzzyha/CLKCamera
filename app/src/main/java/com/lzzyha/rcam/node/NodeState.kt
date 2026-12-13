@@ -19,6 +19,8 @@ object NodeState {
     val qrWifi = MutableStateFlow("")
     val error = MutableStateFlow("")
     val frameCount = MutableStateFlow(0L)
+    /** Bumped on every shutter release, local or remote, so the preview can flash. */
+    val photoTick = MutableStateFlow(0)
     val recording = MutableStateFlow(false)
 
     /** True while a just-stopped clip is being finalized, so the UI can show "saving". */

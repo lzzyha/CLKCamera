@@ -63,6 +63,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
+    private lateinit var flashView: View
+    private var lastPhotoTick = 0
     private lateinit var zoomRow: LinearLayout
 
     private lateinit var addressView: TextView
@@ -96,6 +98,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildLayout())
         observeState()
+        watchPhotoTick()
         maybeAskBatteryExemption()
     }
 
@@ -153,6 +156,16 @@ class MainActivity : ComponentActivity() {
         }
         layer.addView(
             previewView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        // Shutter flash: covers the image only, so the buttons below never blink.
+        flashView = View(this).apply {
+            setBackgroundColor(Color.WHITE)
+            alpha = 0f
+            isClickable = false
+        }
+        layer.addView(
+            flashView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
 
@@ -267,8 +280,8 @@ class MainActivity : ComponentActivity() {
             clipChildren = false
             clipToPadding = false
             isClickable = true
-            setOnClickListener { openLastMedia() }
-            setOnLongClickListener { openGalleryApp(); true }
+            setOnClickListener { openGalleryApp() }
+            setOnLongClickListener { openLastMedia(); true }
         }
         thumbStack.addView(sheet(0x33241A45), FrameLayout.LayoutParams(dp(52), dp(52)).apply {
             leftMargin = dp(9); topMargin = dp(7)
@@ -655,11 +668,9 @@ class MainActivity : ComponentActivity() {
             return
         }
         capturing = true
-        shutter.alpha = 0.5f
         lifecycleScope.launch {
             val entry = withContext(Dispatchers.IO) { service.takePhoto() }
             capturing = false
-            shutter.alpha = 1f
             if (entry != null) {
                 toast("已保存 ${entry.name}")
                 refreshThumb()
@@ -722,6 +733,45 @@ class MainActivity : ComponentActivity() {
         if (!ok && next) toast("这台设备没有闪光灯")
     }
 
+    /**
+     * Every shutter — the button on this screen, the web page or a BLE remote — bumps
+     * [NodeState.photoTick]. Watching it keeps the preview honest: a remote shot still
+     * looks like a shot happened here.
+     */
+    private fun watchPhotoTick() {
+        lastPhotoTick = NodeState.photoTick.value
+        lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(120)
+                val tick = NodeState.photoTick.value
+                if (tick != lastPhotoTick) {
+                    lastPhotoTick = tick
+                    playShutterFx()
+                }
+            }
+        }
+    }
+
+    private fun playShutterFx() {
+        android.util.Log.i("rcam-ui", "shutter fx on tick ${NodeState.photoTick.value}")
+        flashView.animate().cancel()
+        flashView.alpha = 0.55f
+        flashView.animate().alpha(0f).setDuration(400).start()
+
+        shutter.animate().cancel()
+        shutter.scaleX = 0.88f
+        shutter.scaleY = 0.88f
+        shutter.animate().scaleX(1f).scaleY(1f).setDuration(240)
+            .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
+
+        // A short "拍照中" is more legible than a bare flash when you're across the room.
+        shutterLabel.text = "已拍照"
+        lifecycleScope.launch {
+            kotlinx.coroutines.delay(1200)
+            shutterLabel.text = "拍照"
+        }
+    }
+
     private fun refreshThumb() {
         lifecycleScope.launch {
             val entry = withContext(Dispatchers.IO) { CameraServerService.current?.lastMedia() } ?: return@launch
@@ -754,7 +804,11 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         if (target == null) {
-            toast("这台设备没有图库应用")
+            // No gallery app at all: at least show the newest shot in a viewer.
+            lifecycleScope.launch {
+                val entry = withContext(Dispatchers.IO) { CameraServerService.current?.lastMedia() }
+                if (entry != null) openLastMedia() else toast("这台设备没有图库应用")
+            }
             return
         }
         runCatching { startActivity(target) }.onFailure { toast("打不开图库") }
