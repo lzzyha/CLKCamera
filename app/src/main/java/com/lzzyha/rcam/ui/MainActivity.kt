@@ -551,7 +551,7 @@ class MainActivity : ComponentActivity() {
         if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
             previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
         }
-        addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui"
+        addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui?c=${NodeState.pin.value}"
         val port = NodeState.port.value
         val others = NodeState.ips.value.filter { it != NodeState.ip.value }
         hotspotView.text = if (NodeState.hotspotOn.value) {

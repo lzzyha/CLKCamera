@@ -76,7 +76,7 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
 </header>
 
 <section id="login" class="card">
-  <div class="hint">输入相机端屏幕上显示的 6 位配对码。手机需先连上相机热点，或在同一 Wi-Fi。</div>
+  <div id="loginHint" class="hint">输入相机端屏幕上显示的 6 位配对码。手机需先连上相机热点，或在同一 Wi-Fi。</div>
   <input id="pin" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off">
   <div class="row"><button id="doLogin" class="primary">连接相机</button></div>
   <div id="loginErr" class="err"></div>
@@ -121,6 +121,13 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
 <script>
 var base = location.origin;
 var token = localStorage.getItem('rcam.token') || '';
+var query = new URLSearchParams(location.search);
+var urlToken = query.get('t') || '';
+var urlPin = query.get('c') || '';
+if (urlToken) {
+  token = urlToken;
+  localStorage.setItem('rcam.token', token);
+}
 var items = [];
 var offset = 0;
 var total = 0;
@@ -210,9 +217,14 @@ function loadPreview(){
   probe.onerror = function(){ schedulePreview(1500); };
   probe.src = url;
 }
-function login(){
-  var pin = el('pin').value.trim();
-  if (!/^[0-9]{6}$/.test(pin)) { el('loginErr').textContent = '请输入 6 位数字配对码'; return; }
+function cleanUrl(){
+  // 地址栏里的配对码/token 用完就抹掉，避免书签或截图泄露
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+}
+function login(pinOverride, auto){
+  var fromUrl = typeof pinOverride === 'string';
+  var pin = fromUrl ? pinOverride : el('pin').value.trim();
+  if (!fromUrl && !/^[0-9]{6}$/.test(pin)) { el('loginErr').textContent = '请输入 6 位数字配对码'; return; }
   el('doLogin').disabled = true;
   fetch(base + '/api/v1/pair', {
     method: 'POST',
@@ -224,16 +236,28 @@ function login(){
     el('doLogin').disabled = false;
     if (!x.ok) {
       var code = x.j && x.j.error ? x.j.error.code : '';
-      el('loginErr').textContent = code === 'rate_limited' ? '尝试次数过多，等一分钟再试' : '配对码不正确';
+      if (auto) {
+        el('pin').style.display = '';
+        el('doLogin').style.display = '';
+        el('loginHint').textContent = '二维码里的配对码已经用过或过期了，重扫一下相机屏幕上最新的网页码。';
+        el('loginErr').textContent = '';
+        el('pin').focus();
+      } else {
+        el('loginErr').textContent = code === 'rate_limited' ? '尝试次数过多，等一分钟再试' : '配对码不正确';
+      }
       return;
     }
     token = x.j.token;
     localStorage.setItem('rcam.token', token);
     el('pin').value = '';
     el('loginErr').textContent = '';
+    cleanUrl();
     showMain();
   }).catch(function(){
     el('doLogin').disabled = false;
+    if (auto) {
+      el('loginHint').textContent = '连不上相机，确认手机已连上相机热点或同一 Wi-Fi。';
+    }
     el('loginErr').textContent = '连不上相机，先确认手机已连上相机热点';
   });
 }
@@ -437,7 +461,18 @@ el('fps').onchange = function(){
   api('/api/v1/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previewFps: parseInt(el('fps').value, 10)})});
 };
 
-if (token) { showMain(); } else { el('pin').focus(); }
+if (token) {
+  cleanUrl();
+  showMain();
+} else if (urlPin) {
+  // 扫相机屏幕上的网页码：码里带着配对码，直接连，不用手输
+  el('pin').style.display = 'none';
+  el('doLogin').style.display = 'none';
+  el('loginHint').textContent = '正在连接相机…';
+  login(urlPin, true);
+} else {
+  el('pin').focus();
+}
 </script>
 </body>
 </html>
