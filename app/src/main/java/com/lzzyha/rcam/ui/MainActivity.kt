@@ -31,6 +31,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.lzzyha.rcam.R
 import com.lzzyha.rcam.core.MediaEntry
+import com.lzzyha.rcam.node.GalleryPublisher
 import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.Prefs
 import com.lzzyha.rcam.service.CameraServerService
@@ -57,6 +58,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var shutterGlyph: GlyphView
     private lateinit var recordButton: FrameLayout
     private lateinit var recordGlyph: GlyphView
+    private lateinit var shutterLabel: TextView
+    private lateinit var recordLabel: TextView
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
@@ -220,6 +223,7 @@ class MainActivity : ComponentActivity() {
             }
             clipToOutline = true
             setOnClickListener { openLastMedia() }
+            setOnLongClickListener { openGalleryApp(); true }
         }
         val galleryParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.START or Gravity.CENTER_VERTICAL)
         bottom.addView(galleryThumb, galleryParams)
@@ -237,8 +241,14 @@ class MainActivity : ComponentActivity() {
 
         val cluster = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.BOTTOM
         }
+        fun label(text: String): TextView = text(text, 12f, false, Gravity.CENTER).apply {
+            setTextColor(0xF2FFFFFF.toInt())
+            letterSpacing = 0.1f
+            setShadowLayer(6f, 0f, 1f, 0x99000000.toInt())
+        }
+
         shutterGlyph = GlyphView(this).apply { kind = GlyphView.Kind.SHUTTER; tint = Color.WHITE }
         shutter = FrameLayout(this).apply {
             background = ovalBg(0x14FFFFFF)
@@ -247,7 +257,15 @@ class MainActivity : ComponentActivity() {
             applyRipple(this)
         }
         shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER))
-        cluster.addView(shutter, LinearLayout.LayoutParams(dp(88), dp(88)))
+        shutterLabel = label("拍照")
+        val shutterColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(shutter, LinearLayout.LayoutParams(dp(88), dp(88)))
+            addView(shutterLabel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(9) })
+        }
 
         recordGlyph = GlyphView(this).apply { kind = GlyphView.Kind.RECORD; tint = 0xFFFF4D6D.toInt() }
         recordButton = FrameLayout(this).apply {
@@ -257,7 +275,20 @@ class MainActivity : ComponentActivity() {
             applyRipple(this)
         }
         recordButton.addView(recordGlyph, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
-        cluster.addView(recordButton, LinearLayout.LayoutParams(dp(66), dp(66)).apply { leftMargin = dp(18) })
+        recordLabel = label("录像")
+        val recordColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(recordButton, LinearLayout.LayoutParams(dp(66), dp(66)))
+            addView(recordLabel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(9) })
+        }
+
+        cluster.addView(shutterColumn)
+        cluster.addView(recordColumn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(36) })
 
         bottom.addView(
             cluster,
@@ -483,9 +514,12 @@ class MainActivity : ComponentActivity() {
         recordGlyph.kind = if (recording) GlyphView.Kind.STOP else GlyphView.Kind.RECORD
         recordGlyph.tint = if (recording) Color.WHITE else 0xFFFF4D6D.toInt()
         recordButton.background = ovalBg(if (recording) 0xFFE5243F.toInt() else 0x1FFFFFFF, if (recording) 0 else 1, 0x66FFFFFF)
+        recordLabel.text = if (recording) "停止" else "录像"
         // Dim only while the clip is being finalized; taps are ignored in that window.
         recordButton.alpha = if (saving) 0.45f else 1f
         shutter.alpha = if (saving) 0.45f else 1f
+        shutterLabel.alpha = if (saving) 0.45f else 1f
+        recordLabel.alpha = if (saving) 0.45f else 1f
 
         if (recording) {
             if (!recTicking) {
@@ -605,11 +639,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Package of the system gallery app, or null when the device has none. */
+    private fun galleryPackage(): String? = runCatching {
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)
+            .resolveActivity(packageManager)?.packageName
+    }.getOrNull()
+
+    /** Opens the phone's own gallery app (album list), not a single-item viewer. */
+    private fun openGalleryApp() {
+        val gallery = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)
+        val browse = Intent(Intent.ACTION_VIEW).apply {
+            type = "image/*"
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val target = when {
+            gallery.resolveActivity(packageManager) != null -> gallery
+            browse.resolveActivity(packageManager) != null -> browse
+            else -> null
+        }
+        if (target == null) {
+            toast("这台设备没有图库应用")
+            return
+        }
+        runCatching { startActivity(target) }.onFailure { toast("打不开图库") }
+    }
+
     private fun openLastMedia() {
         lifecycleScope.launch {
             val entry: MediaEntry? = withContext(Dispatchers.IO) { CameraServerService.current?.lastMedia() }
             if (entry == null) {
-                toast("还没有照片")
+                openGalleryApp()
                 return@launch
             }
             val file: File? = withContext(Dispatchers.IO) { CameraServerService.current?.mediaFileOf(entry) }
@@ -617,12 +676,20 @@ class MainActivity : ComponentActivity() {
                 toast("文件读不到")
                 return@launch
             }
-            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
+            // Prefer the MediaStore copy: handing its uri to ACTION_VIEW opens the
+            // system gallery (相册) on that shot instead of a one-off viewer.
+            val published = withContext(Dispatchers.IO) { GalleryPublisher.find(this@MainActivity, entry.name) }
+            val uri = published
+                ?: FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, if (entry.type == "video") "video/*" else "image/*")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            runCatching { startActivity(intent) }.onFailure { toast("没有能打开它的应用") }
+            // Pin it to the gallery app so we don't get a "open with" chooser.
+            val pkg = galleryPackage()
+            val direct = if (pkg != null) Intent(intent).setPackage(pkg) else null
+            val target = if (direct != null && direct.resolveActivity(packageManager) != null) direct else intent
+            runCatching { startActivity(target) }.onFailure { toast("没有能打开它的应用") }
         }
     }
 

@@ -33,6 +33,11 @@ class CameraNodeBackend(
     private val frameSeq = AtomicLong(0)
     private val frameCounter = AtomicLong(0)
 
+    /** Copies finished clips into MediaStore without blocking the capture path. */
+    private val publishExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rcam-gallery").apply { isDaemon = true }
+    }
+
     @Volatile
     private var frame: Frame? = null
 
@@ -117,6 +122,9 @@ class CameraNodeBackend(
         val file = media.newPhotoFile()
         controller.capturePhoto(file)
         media.refresh()
+        // Photos are small: publish synchronously so the system gallery has it by the
+        // time the remote side shows the thumbnail.
+        runCatching { GalleryPublisher.publish(context, file) }
         return media.entry(file.name) ?: throw IllegalStateException("photo written but not readable")
     }
 
@@ -143,6 +151,8 @@ class CameraNodeBackend(
             recordingFile = null
             media.refresh()
             val entry = media.entry(file.name) ?: return null
+            // Clips can be large; copy into the gallery off the request path.
+            publishExecutor.execute { runCatching { GalleryPublisher.publish(context, file) } }
             return entry.copy(durationMs = if (entry.durationMs > 0) entry.durationMs else duration)
         } finally {
             NodeState.recordingSaving.value = false
