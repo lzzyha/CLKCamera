@@ -193,12 +193,12 @@ Field-level detail is in [PROTOCOL.md](PROTOCOL.md) section 6.
 
 ## 10. Repositories
 
-- `RmtCameraX` — camera app (this repo), including the web console.
+- `CLKCamera` — camera app (this repo), including the web console.
 - `CLKMiniapp` — WeChat Mini Program.
 - `RmtCameraY` — iOS remote.
 
 ```
-RmtCameraX/
+CLKCamera/
 ├── app/src/main/java/com/lzzyha/rcam/{core,ble,node,service,ui}
 ├── app/src/test/            protocol and pure-logic tests
 ├── docs/PROTOCOL.md         HTTP and BLE protocol

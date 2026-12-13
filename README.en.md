@@ -1,4 +1,4 @@
-# RmtCameraX · Android camera node ("CLK Camera")
+# CLKCamera · Android camera node ("CLK Camera")
 
 Turns a retired phone (here: an OPPO flip with a cracked inner screen, only the 3-inch outer display left) into a remote-controllable camera. It starts its service on boot, raises its own Wi-Fi hotspot, and serves HTTP so a web page, a WeChat Mini Program or the iOS app can preview, shoot, record, browse and download.
 
