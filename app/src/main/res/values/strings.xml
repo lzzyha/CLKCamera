@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">RCam-A 相机端</string>
+    <string name="app_name">RmtCameraX 相机端</string>
     <string name="notification_channel">远程相机服务</string>
     <string name="notification_title">远程相机服务运行中</string>
     <string name="notification_action_stop">停止</string>

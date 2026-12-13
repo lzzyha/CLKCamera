@@ -35,7 +35,7 @@ class ApiRoutes(
 
     private fun register() {
         router.get("/") {
-            _, _ -> HttpResponse.text(200, "RCam-A ${backend.appVersion}\nCamera node is running.\n")
+            _, _ -> HttpResponse.text(200, "RmtCameraX ${backend.appVersion}\nCamera node is running.\n")
         }
 
         router.get("/health") {
@@ -316,7 +316,6 @@ class ApiRoutes(
         val deadline = System.currentTimeMillis() + maxMs
         var lastSeq = -1L
         var lastSent = 0L
-        var failures = 0
         try {
             while (System.currentTimeMillis() < deadline && !Thread.currentThread().isInterrupted) {
                 val frame = backend.currentFrame()
@@ -339,7 +338,6 @@ class ApiRoutes(
                 out.flush()
                 lastSeq = frame.seq
                 lastSent = System.currentTimeMillis()
-                failures = 0
             }
         } catch (e: IOException) {
             // client closed the stream

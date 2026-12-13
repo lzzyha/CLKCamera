@@ -1,6 +1,6 @@
-# RCam-A · Android 相机端
+# RmtCameraX · Android 相机端
 
-把一台废旧手机（本项目用屏幕破裂的 OPPO 小折叠改造）变成可控的远程相机：开机后自建 Wi-Fi 热点，跑一个 HTTP 服务，供遥控端（RCam-B，iOS）预览画面、拍照、录像、浏览和下载相册。
+把一台废旧手机（本项目用屏幕破裂的 OPPO 小折叠改造）变成可控的远程相机：开机后自建 Wi-Fi 热点，跑一个 HTTP 服务，供遥控端（RmtCameraY，iOS）预览画面、拍照、录像、浏览和下载相册。
 
 相机端没有任何"遥控端专属"逻辑，任何能发 HTTP 请求的客户端都能接入，协议见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
@@ -50,7 +50,7 @@ app/src/main/java/com/lzzyha/rcam/
 ├── service/       # 前台服务，串起相机 + HTTP + 热点
 └── ui/            # 设备上的状态页（二维码、配对码、按钮）
 app/src/test/      # 用假 backend 驱动的接口/协议测试
-docs/PROTOCOL.md   # 与 B 端共享的协议
+docs/PROTOCOL.md   # 与 Y 端共享的协议
 ```
 
 `core` 不依赖 Android，因此可以在普通 JVM 上把整条 HTTP 协议跑一遍；`node`/`service` 才是设备相关部分。
@@ -59,7 +59,7 @@ docs/PROTOCOL.md   # 与 B 端共享的协议
 
 - `assembleDebug` 通过（AGP 8.5.2 / Kotlin 1.9.24 / compileSdk 34）。
 - 14 个 JVM 单元测试通过，覆盖：鉴权与配对限速、401、相册列表、Range 206/416、删除、设置校验、拍照/录像状态机、MJPEG 多段帧、CORS。
-- 模拟器上安装启动、HTTP 接口联调（见下）。
+- 本机无可用模拟器（镜像下载只有约 100 KB/s），尚未做安装启动与实机联调。
 
 ## 已知限制
 

@@ -263,7 +263,7 @@ class HttpServer(
             headers["Content-Length"] = response.body.size.toString()
         }
         headers["Connection"] = "close"
-        headers["Server"] = "RCam-A"
+        headers["Server"] = "RmtCameraX"
         if (!headers.containsKey("Cache-Control")) headers["Cache-Control"] = "no-store"
         if (!headers.containsKey("Access-Control-Allow-Origin")) headers["Access-Control-Allow-Origin"] = "*"
         for ((k, v) in headers) head.append(k).append(": ").append(v).append("\r\n")
