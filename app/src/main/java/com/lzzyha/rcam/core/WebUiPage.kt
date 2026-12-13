@@ -56,7 +56,7 @@ button[disabled]{opacity:.45}
 .cell .badge{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.6);font-size:11px;padding:2px 6px;border-radius:6px}
 .viewer{position:fixed;inset:0;background:#0b0616;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom);z-index:50}
 .viewerBar{display:flex;justify-content:space-between;align-items:center;padding:12px 2px;font-size:13px;color:#c9b8e6}
-.vbody{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.vbody{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .vbody img,.vbody video{max-width:100%;max-height:100%;border-radius:12px}
 a.link{display:flex;align-items:center;justify-content:center;text-decoration:none;border-radius:12px;padding:13px 16px;font-weight:600;background:linear-gradient(135deg,#7a2bd6,#c0269a);color:#fff}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(40,24,66,.96);border:1px solid #4a3670;padding:10px 18px;border-radius:999px;font-size:13px;z-index:99}
@@ -112,7 +112,7 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
   <div class="viewerBar"><span id="vname">预览</span><button id="vclose" class="ghost">关闭</button></div>
   <div id="vbody" class="vbody"></div>
   <div class="row"><a id="vdl" class="link" download>下载到本机</a><button id="vdel" class="danger">删除</button></div>
-  <div class="hint">iOS 上图片和视频也可以长按直接存到相册</div>
+  <div class="hint">左右滑动切换上一张 / 下一张 · iOS 上图片和视频也可以长按直接存到相册</div>
 </div>
 <div id="toast" class="toast hidden"></div>
 """
@@ -129,6 +129,7 @@ if (urlToken) {
   localStorage.setItem('rcam.token', token);
 }
 var items = [];
+var viewerIndex = -1;
 var offset = 0;
 var total = 0;
 var selecting = false;
@@ -315,7 +316,7 @@ function toggleRecord(){
 }
 function loadMedia(reset){
   if (reset) { offset = 0; items = []; el('grid').innerHTML = ''; }
-  api('/api/v1/media?offset=' + offset + '&limit=30').then(function(r){ return r.json(); }).then(function(j){
+  return api('/api/v1/media?offset=' + offset + '&limit=30').then(function(r){ return r.json(); }).then(function(j){
     total = j.total || 0;
     (j.items || []).forEach(function(it){
       items.push(it);
@@ -366,8 +367,17 @@ function cell(it){
   return d;
 }
 function openViewer(it){
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].id === it.id) { viewerIndex = i; break; }
+  }
+  renderViewer();
+  el('viewer').classList.remove('hidden');
+}
+function renderViewer(){
+  var it = items[viewerIndex];
+  if (!it) { closeViewer(); return; }
   currentId = it.id;
-  el('vname').textContent = it.name;
+  el('vname').textContent = it.name + '  ' + (viewerIndex + 1) + ' / ' + items.length;
   var body = el('vbody');
   body.innerHTML = '';
   if (it.type === 'video') {
@@ -381,15 +391,40 @@ function openViewer(it){
     var i = document.createElement('img');
     i.src = mediaUrl(it.fileUrl, true);
     body.appendChild(i);
+    preloadAround();
   }
   var dl = el('vdl');
   dl.href = mediaUrl(it.fileUrl, true);
   dl.setAttribute('download', it.name);
-  el('viewer').classList.remove('hidden');
+}
+function preloadAround(){
+  [viewerIndex - 1, viewerIndex + 1].forEach(function(n){
+    if (n < 0 || n >= items.length || items[n].type === 'video') return;
+    var im = new Image();
+    im.src = mediaUrl(items[n].fileUrl, true);
+  });
+}
+function stepViewer(delta){
+  var n = viewerIndex + delta;
+  if (n < 0) { toast('已经是第一张'); return; }
+  if (n >= items.length) {
+    if (offset < total) {
+      loadMedia(false).then(function(){
+        if (n < items.length) { viewerIndex = n; renderViewer(); return; }
+        toast('已经是最后一张');
+      });
+      return;
+    }
+    toast('已经是最后一张');
+    return;
+  }
+  viewerIndex = n;
+  renderViewer();
 }
 function closeViewer(){
   el('vbody').innerHTML = '';
   el('viewer').classList.add('hidden');
+  viewerIndex = -1;
 }
 function setSelecting(on){
   selecting = on;
@@ -452,6 +487,31 @@ el('more').onclick = function(){ loadMedia(false); };
 el('logout').onclick = logout;
 el('vclose').onclick = closeViewer;
 el('vdel').onclick = deleteCurrent;
+(function(){
+  var sx = 0, sy = 0, active = false;
+  var body = el('vbody');
+  body.addEventListener('touchstart', function(e){
+    if (!e.touches || e.touches.length !== 1) { active = false; return; }
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; active = true;
+  }, {passive: true});
+  body.addEventListener('touchend', function(e){
+    if (!active) return;
+    active = false;
+    if (!e.changedTouches || !e.changedTouches.length) return;
+    var it = items[viewerIndex];
+    if (!it || it.type === 'video') return;
+    var dx = e.changedTouches[0].clientX - sx;
+    var dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) < 45 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+    stepViewer(dx < 0 ? 1 : -1);
+  }, {passive: true});
+  document.addEventListener('keydown', function(e){
+    if (el('viewer').classList.contains('hidden')) return;
+    if (e.key === 'ArrowLeft') stepViewer(-1);
+    else if (e.key === 'ArrowRight') stepViewer(1);
+    else if (e.key === 'Escape') closeViewer();
+  });
+})();
 el('selMode').onclick = function(){ setSelecting(!selecting); };
 el('selCancel').onclick = function(){ setSelecting(false); };
 el('selDl').onclick = downloadSelected;
