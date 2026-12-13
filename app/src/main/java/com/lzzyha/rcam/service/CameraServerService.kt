@@ -19,6 +19,7 @@ import com.lzzyha.rcam.ble.BleControlServer
 import com.lzzyha.rcam.ble.BleProtocol
 import com.lzzyha.rcam.core.ApiRoutes
 import com.lzzyha.rcam.core.HttpServer
+import com.lzzyha.rcam.core.MediaEntry
 import com.lzzyha.rcam.node.CameraNodeBackend
 import com.lzzyha.rcam.node.HotspotController
 import com.lzzyha.rcam.node.MediaRepository
@@ -45,6 +46,50 @@ class CameraServerService : LifecycleService() {
     private var ble: BleControlServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var started = false
+
+    init {
+        current = this
+    }
+
+    /** Live viewfinder hook used by [MainActivity]; null while the camera is busy recording. */
+    fun attachPreview(surfaceProvider: androidx.camera.core.Preview.SurfaceProvider) {
+        backend?.cameraState()?.attachPreview(surfaceProvider)
+    }
+
+    fun detachPreview() {
+        backend?.cameraState()?.detachPreview()
+    }
+
+    fun takePhoto(): MediaEntry? = runCatching { backend?.capturePhoto() }.getOrNull()
+
+    fun toggleRecording(): Boolean {
+        val node = backend ?: return false
+        return runCatching {
+            if (node.cameraState()?.isRecording == true) {
+                node.stopRecording()
+                false
+            } else {
+                node.startRecording()
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    fun switchLens(): Boolean = runCatching { backend?.cameraState()?.switchLens() == true }.getOrDefault(false)
+
+    fun hasFlash(): Boolean = runCatching { backend?.cameraState()?.hasFlash() == true }.getOrDefault(false)
+
+    fun setTorch(on: Boolean): Boolean = runCatching { backend?.cameraState()?.setTorch(on) == true }.getOrDefault(false)
+
+    fun isTorchOn(): Boolean = runCatching { backend?.cameraState()?.isTorchOn() == true }.getOrDefault(false)
+
+    fun lastMedia(): MediaEntry? = runCatching { backend?.listMedia(0, 1)?.second?.firstOrNull() }.getOrNull()
+
+    fun mediaFileOf(entry: MediaEntry): File? = runCatching { backend?.mediaFile(entry.id) }.getOrNull()
+
+    fun mediaThumbOf(entry: MediaEntry): File? = runCatching { backend?.mediaThumb(entry.id) }.getOrNull()
+
+    fun lensCount(): Int = runCatching { backend?.cameraState()?.lensCount() ?: 0 }.getOrDefault(0)
 
     override fun onCreate() {
         super.onCreate()
@@ -195,6 +240,8 @@ class CameraServerService : LifecycleService() {
         NodeState.ssid.value = hot.ssid
         NodeState.hotspotPassword.value = hot.password
         NodeState.qr.value = node.pairingQr()
+        NodeState.qrWeb.value = node.webUiUrl()
+        NodeState.qrWifi.value = node.wifiQrPayload()
         if (hot.message.isNotBlank() && !hot.enabled) NodeState.error.value = hot.message
     }
 
@@ -271,6 +318,7 @@ class CameraServerService : LifecycleService() {
         started = false
         NodeState.running.value = false
         NodeState.recording.value = false
+        if (current === this) current = null
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
@@ -278,6 +326,10 @@ class CameraServerService : LifecycleService() {
     companion object {
         private const val TAG = "RCam-Service"
         const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        var current: CameraServerService? = null
+            private set
         const val ACTION_STOP = "com.lzzyha.rcam.action.STOP"
         const val ACTION_REFRESH_PIN = "com.lzzyha.rcam.action.REFRESH_PIN"
         const val ACTION_RESTART_SERVER = "com.lzzyha.rcam.action.RESTART_SERVER"

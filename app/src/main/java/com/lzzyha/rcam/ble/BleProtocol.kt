@@ -75,10 +75,21 @@ class BleProtocol(
         )
     }
 
-    private fun authenticate(session: Session, pin: String): Result {
+    private fun authenticate(session: Session, secret: String): Result {
         if (session.authorized) return Result(listOf("AUTH OK"))
-        if (pin.isBlank()) return Result(listOf("ERR PIN"))
-        return when (auth.pair(pin)) {
+        if (secret.isBlank()) return Result(listOf("ERR PIN"))
+        // A long secret is a previously issued token, so the mini program only needs the
+        // PIN the very first time and can re-authenticate silently after that.
+        if (secret.length >= TOKEN_MIN_LENGTH) {
+            return if (auth.isTokenValid(secret.trim())) {
+                session.authorized = true
+                session.failures = 0
+                Result(listOf("AUTH OK " + auth.currentToken()))
+            } else {
+                Result(listOf("AUTH BAD -1"))
+            }
+        }
+        return when (auth.pair(secret)) {
             PairOutcome.OK -> {
                 session.authorized = true
                 session.failures = 0
@@ -160,6 +171,7 @@ class BleProtocol(
     companion object {
         private val WHITESPACE = Regex("\\s+")
         private const val MAX_FAILURES = 3
+        private const val TOKEN_MIN_LENGTH = 32
 
         /** Longest line we ever emit, used by the transport to size its chunks. */
         const val MAX_LINE_BYTES = 220

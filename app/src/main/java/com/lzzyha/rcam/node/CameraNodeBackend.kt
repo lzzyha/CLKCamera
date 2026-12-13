@@ -176,6 +176,24 @@ class CameraNodeBackend(
 
     override fun hotspotState(): HotspotState = hotspot.current()
 
+    /** Address the phone should open in Safari when it is already on the camera hotspot. */
+    fun webUiUrl(): String {
+        val hot = hotspot.current()
+        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "" }
+        return if (ip.isBlank()) "" else "http://$ip:$port/ui"
+    }
+
+    /** WiFi QR payload that iOS Camera can scan to join the hotspot directly. */
+    fun wifiQrPayload(): String {
+        val hot = hotspot.current()
+        if (!hot.enabled || hot.ssid.isBlank()) return ""
+        val auth = if (hot.password.isBlank()) "nopass" else "WPA"
+        return "WIFI:T:$auth;S:${escapeWifi(hot.ssid)};P:${escapeWifi(hot.password)};;"
+    }
+
+    private fun escapeWifi(value: String): String =
+        value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
+
     override fun startHotspot(): HotspotState = hotspot.start()
 
     override fun stopHotspot(): HotspotState = hotspot.stop()

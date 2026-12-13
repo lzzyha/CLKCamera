@@ -18,6 +18,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -65,6 +66,7 @@ class CameraController(
     private var imageAnalysis: ImageAnalysis? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
+    private var camera: androidx.camera.core.Camera? = null
     private var recording: Recording? = null
     private var recordingStartedAt = 0L
     private val finalizeLatch = AtomicReference<CountDownLatch?>(null)
@@ -81,6 +83,46 @@ class CameraController(
     @Volatile
     var lastError: String = ""
         private set
+
+    /** Live viewfinder surface, provided by the on-device camera UI. */
+    @Volatile
+    private var previewProvider: Preview.SurfaceProvider? = null
+
+    @Volatile
+    private var useFrontLens: Boolean = false
+
+    @Volatile
+    private var torchOn: Boolean = false
+
+    fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
+        previewProvider = surfaceProvider
+        if (!isRecording) bindIdle()
+    }
+
+    fun detachPreview() {
+        previewProvider = null
+        if (!isRecording) bindIdle()
+    }
+
+    /** Swaps front/back lens; returns true when the front lens is now active. */
+    fun switchLens(): Boolean {
+        useFrontLens = !useFrontLens
+        if (!isRecording) bindIdle()
+        return useFrontLens
+    }
+
+    fun hasFlash(): Boolean = runCatching { camera?.cameraInfo?.hasFlashUnit() == true }.getOrDefault(false)
+
+    fun setTorch(on: Boolean): Boolean {
+        torchOn = on
+        val ok = runCatching { camera?.cameraControl?.enableTorch(on) }.isSuccess
+        if (!ok) torchOn = false
+        return ok
+    }
+
+    fun isTorchOn(): Boolean = torchOn
+
+    fun lensCount(): Int = runCatching { provider?.availableCameraInfos?.size ?: 0 }.getOrDefault(0)
 
     fun start() = onCamera {
         openProvider()
@@ -147,7 +189,10 @@ class CameraController(
 
         onMain {
             cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), video)
+            val uses = ArrayList<androidx.camera.core.UseCase>()
+            buildPreview()?.let { uses.add(it) }
+            uses.add(video)
+            camera = cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), *uses.toTypedArray())
         }
         videoCapture = video
         imageAnalysis = null
@@ -203,11 +248,19 @@ class CameraController(
         val infos = runCatching { cameraProvider.availableCameraInfos }.getOrDefault(emptyList())
         val back = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_BACK }
         val front = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_FRONT }
-        val chosen = back ?: front ?: infos.firstOrNull()
-            ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        val chosen = if (useFrontLens) {
+            front ?: back ?: infos.firstOrNull()
+        } else {
+            back ?: front ?: infos.firstOrNull()
+        } ?: return CameraSelector.DEFAULT_BACK_CAMERA
         return CameraSelector.Builder()
             .addCameraFilter { candidates -> candidates.filter { it == chosen } }
             .build()
+    }
+
+    private fun buildPreview(): Preview? {
+        val surface = previewProvider ?: return null
+        return Preview.Builder().build().also { it.setSurfaceProvider(surface) }
     }
 
     private fun facing(info: CameraInfo): Int? = runCatching { info.lensFacing }.getOrNull()
@@ -231,13 +284,18 @@ class CameraController(
             .build()
 
         val analysis = buildAnalysis(width, height)
+        val preview = buildPreview()
 
         // CameraX requires bind/unbind on the main thread.
         val bound = runCatching {
             onMain {
                 val cameraSelector = selector(cameraProvider)
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, analysis, capture)
+                val uses = ArrayList<androidx.camera.core.UseCase>()
+                preview?.let { uses.add(it) }
+                uses.add(analysis)
+                uses.add(capture)
+                camera = cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, *uses.toTypedArray())
             }
         }.isSuccess || runCatching {
             onMain {
@@ -249,7 +307,12 @@ class CameraController(
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
                 fallbackAnalysis.setAnalyzer(cameraExecutor) { image -> analyze(image) }
-                cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, fallbackAnalysis, capture)
+                val retryPreview = buildPreview()
+                val uses = ArrayList<androidx.camera.core.UseCase>()
+                retryPreview?.let { uses.add(it) }
+                uses.add(fallbackAnalysis)
+                uses.add(capture)
+                camera = cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, *uses.toTypedArray())
                 imageAnalysis = fallbackAnalysis
             }
         }.isSuccess

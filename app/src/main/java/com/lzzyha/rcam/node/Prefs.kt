@@ -41,4 +41,16 @@ class Prefs(context: Context) : KeyValueStore {
     fun setAutoHotspot(enabled: Boolean) {
         sp.edit().putBoolean("settings.autoHotspot", enabled).apply()
     }
+
+    fun bootStart(): Boolean = sp.getBoolean("settings.bootStart", true)
+
+    fun setBootStart(enabled: Boolean) {
+        sp.edit().putBoolean("settings.bootStart", enabled).apply()
+    }
+
+    fun askedBattery(): Boolean = sp.getBoolean("settings.askedBattery", false)
+
+    fun markAskedBattery() {
+        sp.edit().putBoolean("settings.askedBattery", true).apply()
+    }
 }

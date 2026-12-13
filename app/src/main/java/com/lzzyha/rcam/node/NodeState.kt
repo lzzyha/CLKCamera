@@ -15,6 +15,8 @@ object NodeState {
     val hotspotIp = MutableStateFlow("")
     val ips = MutableStateFlow<List<String>>(emptyList())
     val qr = MutableStateFlow("")
+    val qrWeb = MutableStateFlow("")
+    val qrWifi = MutableStateFlow("")
     val error = MutableStateFlow("")
     val frameCount = MutableStateFlow(0L)
     val recording = MutableStateFlow(false)

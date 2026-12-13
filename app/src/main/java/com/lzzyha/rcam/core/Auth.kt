@@ -56,8 +56,12 @@ class AuthManager(
         // `?t=` exists so plain <img>/<video> tags in the web UI and in the WeChat
         // mini program can load media without being able to set headers.
         val candidate = request.bearerToken ?: request.param("t")?.takeIf { it.isNotBlank() } ?: return false
-        return constantTimeEquals(candidate, currentToken())
+        return isTokenValid(candidate)
     }
+
+    /** Checks a stored bearer token, used by the BLE channel for re-pairing without the PIN. */
+    fun isTokenValid(candidate: String): Boolean =
+        candidate.length >= 32 && constantTimeEquals(candidate, currentToken())
 
     fun pair(pinCandidate: String, nowMs: Long = now()): PairOutcome = synchronized(lock) {
         while (failures.isNotEmpty() && nowMs - failures.first() > WINDOW_MS) failures.removeFirst()
