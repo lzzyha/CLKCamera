@@ -111,6 +111,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 从后台回来、服务被系统回收后，不用手点按钮，直接补起
+        if (!NodeState.running.value && !NodeState.starting.value && hasPermission(Manifest.permission.CAMERA)) {
+            CameraServerService.start(this)
+        } else if (NodeState.running.value) {
+            attachPreview()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         if (previewAttached) {
@@ -466,6 +476,11 @@ class MainActivity : ComponentActivity() {
         box.addView(bootSwitch)
 
         box.addView(Button(this).apply {
+            text = "允许开机自启（悬浮窗权限）"
+            setOnClickListener { requestOverlayPermission() }
+        })
+
+        box.addView(Button(this).apply {
             text = "允许后台常驻（忽略电池优化）"
             setOnClickListener { requestBatteryExemption() }
         })
@@ -801,8 +816,27 @@ class MainActivity : ComponentActivity() {
         toast("正在启动服务…")
     }
 
-    private fun maybeAskBatteryExemption() {
-        if (prefs.askedBattery()) return
+    /**
+     * Android 14+ 不允许后台启动相机前台服务，唯一对普通应用可用的豁免是
+     * 「显示在其他应用上层」。给了它，开机后就能无人值守自动恢复。
+     */
+    private fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (Settings.canDrawOverlays(this)) {
+            toast("已允许，重启后会自动恢复服务")
+            return
+        }
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        }.onFailure { toast("打不开权限页，请到系统设置里找「显示在其他应用上层」") }
+    }
+
+    private fun maybeAskBatteryExemption() {        if (prefs.askedBattery()) return
         prefs.markAskedBattery()
         if (isBatteryExempt()) return
         requestBatteryExemption()
