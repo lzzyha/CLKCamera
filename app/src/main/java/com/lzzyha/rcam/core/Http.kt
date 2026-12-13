@@ -367,6 +367,65 @@ class HttpServer(
             return resp
         }
 
+        /**
+         * Same shape as [fileResponse], but the bytes come from a stream supplier — used for
+         * MediaStore items, where there is no file path to hand around.
+         */
+        fun streamResponse(
+            open: () -> java.io.InputStream?,
+            length: Long,
+            range: ByteRange?,
+            contentType: String,
+            etag: String?,
+            extraHeaders: Map<String, String> = emptyMap(),
+        ): HttpResponse {
+            val resp: HttpResponse = if (range == null) {
+                HttpResponse(
+                    200,
+                    linkedMapOf(
+                        "Content-Type" to contentType,
+                        "Content-Length" to length.toString(),
+                        "Accept-Ranges" to "bytes",
+                    ),
+                ).apply { streamer = { out -> copyStream(open(), 0, length, out) } }
+            } else {
+                HttpResponse(
+                    206,
+                    linkedMapOf(
+                        "Content-Type" to contentType,
+                        "Content-Length" to range.length.toString(),
+                        "Content-Range" to "bytes ${range.start}-${range.endInclusive}/$length",
+                        "Accept-Ranges" to "bytes",
+                    ),
+                ).apply { streamer = { out -> copyStream(open(), range.start, range.length, out) } }
+            }
+            if (etag != null) resp.headers["ETag"] = "\"$etag\""
+            for ((k, v) in extraHeaders) resp.headers[k] = v
+            return resp
+        }
+
+        private fun copyStream(input: java.io.InputStream?, start: Long, length: Long, out: OutputStream) {
+            if (input == null || length <= 0) return
+            input.use { stream ->
+                var skipped = 0L
+                while (skipped < start) {
+                    val s = stream.skip(start - skipped)
+                    if (s <= 0) break
+                    skipped += s
+                }
+                val buffer = ByteArray(64 * 1024)
+                var remaining = length
+                while (remaining > 0) {
+                    val want = minOf(buffer.size.toLong(), remaining).toInt()
+                    val n = stream.read(buffer, 0, want)
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    remaining -= n
+                }
+            }
+            out.flush()
+        }
+
         private fun copyFile(file: File, start: Long, length: Long, out: OutputStream) {
             if (length <= 0) return
             FileInputStream(file).use { fis ->

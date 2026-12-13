@@ -28,6 +28,8 @@ class MediaRepository(rootDir: File) {
 
     fun newPhotoFile(): File = File(root, "IMG_${stamp()}.jpg")
 
+    fun thumbDir(): File = thumbDir
+
     fun newVideoFile(): File = File(root, "VID_${stamp()}.mp4")
 
     fun totalCount(): Int = listFiles().size

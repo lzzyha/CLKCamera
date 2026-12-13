@@ -142,6 +142,7 @@ class ApiRoutes(
                     "previewFrames" to s.previewFrames,
                     "lastError" to s.lastError,
                     "remoteCount" to s.remoteCount,
+                    "galleryAvailable" to backend.galleryAvailable(),
                 ))
             }
         }
@@ -246,24 +247,38 @@ class ApiRoutes(
                 val id = params["id"] ?: ""
                 val entry = backend.mediaEntry(id)
                     ?: return@authed HttpResponse.error(404, "not_found", "unknown media id")
-                val file = backend.mediaFile(id)
+                val length = backend.mediaLength(id)
                     ?: return@authed HttpResponse.error(404, "not_found", "file missing")
-                val etag = "${entry.size}-${file.lastModified()}"
+                val etag = backend.mediaEtag(id) ?: "${entry.size}-$length"
                 val header = req.header("if-none-match")
                 if (header == "\"$etag\"" && req.header("range") == null) {
                     return@authed HttpResponse(304, linkedMapOf("ETag" to "\"$etag\""))
                 }
-                val range = ByteRange.parse(req.header("range"), entry.size)
+                val range = ByteRange.parse(req.header("range"), length)
                 if (range == null && req.header("range") != null) {
-                    return@authed HttpResponse(416, linkedMapOf("Content-Range" to "bytes */${entry.size}"))
+                    return@authed HttpResponse(416, linkedMapOf("Content-Range" to "bytes */$length"))
                 }
-                HttpServer.fileResponse(
-                    file = file,
-                    range = range,
-                    contentType = entry.mime,
-                    etag = etag,
-                    extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"${entry.name}\""),
-                )
+                val extra = mapOf("Content-Disposition" to "attachment; filename=\"${entry.name}\"")
+                val file = backend.mediaFile(id)
+                if (file != null) {
+                    HttpServer.fileResponse(
+                        file = file,
+                        range = range,
+                        contentType = entry.mime,
+                        etag = etag,
+                        extraHeaders = extra,
+                    )
+                } else {
+                    // System gallery item: stream straight out of MediaStore.
+                    HttpServer.streamResponse(
+                        open = { backend.mediaStream(id) },
+                        length = length,
+                        range = range,
+                        contentType = entry.mime,
+                        etag = etag,
+                        extraHeaders = extra,
+                    )
+                }
             }
         }
 
@@ -275,8 +290,10 @@ class ApiRoutes(
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
                 if (ids.isEmpty()) return@authed HttpResponse.error(400, "bad_request", "ids required")
-                val files = ids.mapNotNull { id -> backend.mediaFile(id)?.takeIf { it.exists() && it.isFile } }
-                if (files.isEmpty()) return@authed HttpResponse.error(404, "not_found", "no files")
+                val picks = ids.mapNotNull { id ->
+                    backend.mediaEntry(id)?.let { id to it }
+                }
+                if (picks.isEmpty()) return@authed HttpResponse.error(404, "not_found", "no files")
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
                 HttpResponse(
                     200,
@@ -289,10 +306,10 @@ class ApiRoutes(
                         val buffer = ByteArray(64 * 1024)
                         val zip = java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(out, 64 * 1024))
                         try {
-                            for (file in files) {
+                            for ((id, entry) in picks) {
                                 runCatching {
-                                    zip.putNextEntry(java.util.zip.ZipEntry(file.name))
-                                    file.inputStream().use { input ->
+                                    zip.putNextEntry(java.util.zip.ZipEntry(entry.name))
+                                    backend.mediaStream(id)?.use { input ->
                                         while (true) {
                                             val read = input.read(buffer)
                                             if (read <= 0) break
@@ -315,7 +332,9 @@ class ApiRoutes(
             authed(req) {
                 val id = params["id"] ?: ""
                 if (backend.deleteMedia(id)) HttpResponse.empty(204)
-                else HttpResponse.error(404, "not_found", "unknown media id")
+                else if (backend.isSystemMedia(id)) {
+                    HttpResponse.error(409, "read_only", "系统相册里的其他照片需要在手机上删除")
+                } else HttpResponse.error(404, "not_found", "unknown media id")
             }
         }
         router.get("/api/v1/settings") { req, _ ->

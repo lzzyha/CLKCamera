@@ -162,15 +162,44 @@ class CameraNodeBackend(
         }
     }
 
-    override fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> = media.list(offset, limit)
+    private val gallery = GalleryRepository(context, media.thumbDir())
 
-    override fun mediaEntry(id: String): MediaEntry? = media.entry(id)
+    override fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> =
+        if (gallery.available()) gallery.list(offset, limit) else media.list(offset, limit)
 
-    override fun mediaFile(id: String): File? = media.file(id)
+    override fun mediaEntry(id: String): MediaEntry? =
+        if (id.startsWith(GalleryRepository.PREFIX)) gallery.entry(id) else media.entry(id)
 
-    override fun mediaThumb(id: String): File? = media.thumb(id)
+    override fun mediaFile(id: String): File? =
+        if (id.startsWith(GalleryRepository.PREFIX)) null else media.file(id)
+
+    override fun mediaThumb(id: String): File? =
+        if (id.startsWith(GalleryRepository.PREFIX)) gallery.thumb(id) else media.thumb(id)
+
+    override fun mediaLength(id: String): Long? =
+        if (id.startsWith(GalleryRepository.PREFIX)) gallery.length(id) else media.file(id)?.length()
+
+    override fun mediaStream(id: String): java.io.InputStream? =
+        if (id.startsWith(GalleryRepository.PREFIX)) gallery.openStream(id) else media.file(id)?.inputStream()
+
+    override fun mediaEtag(id: String): String? =
+        if (id.startsWith(GalleryRepository.PREFIX)) gallery.etag(id) else null
+
+    override fun isSystemMedia(id: String): Boolean = id.startsWith(GalleryRepository.PREFIX)
+
+    override fun galleryAvailable(): Boolean = gallery.available()
+
+    override fun lastCapture(): MediaEntry? = media.list(0, 1).second.firstOrNull()
 
     override fun deleteMedia(id: String): Boolean {
+        if (id.startsWith(GalleryRepository.PREFIX)) {
+            val entry = gallery.entry(id)
+            if (!gallery.ownedByUs(id)) return false
+            val removed = gallery.delete(id)
+            // Our own captures also have a private copy; drop it so the album stays honest.
+            if (removed && entry != null) runCatching { media.delete(entry.name) }
+            return removed
+        }
         val removed = media.delete(id)
         // Keep the system gallery in sync: drop the copy we published for this capture.
         if (removed) runCatching { GalleryPublisher.remove(context, id) }

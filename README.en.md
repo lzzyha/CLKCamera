@@ -16,7 +16,7 @@ There is nothing remote-specific in the camera: any HTTP client can drive it (se
 - **Viewfinder.** CameraX `ImageAnalysis` → JPEG → `multipart/x-mixed-replace` (MJPEG), 10 fps at 960 wide by default, configurable.
 - **Photo / video.** `ImageCapture` and `VideoCapture` (FHD default; HD/UHD/SD available). Recording runs on its own `rcam-video` thread, so stop-to-ready is about 0.2–0.4s.
 - **Remote shutter feedback.** A shutter from any source makes the camera screen flash white, bounce the shutter key and show "已拍照".
-- **Album.** List, thumbnails, original download (Range supported), delete; deleting also removes the system-gallery copy. Shots are published to the system album "CLK相机".
+- **Album.** List, thumbnails, original download (Range supported), delete. The web page lists the **whole device gallery** — existing photos, screenshots, downloads and videos included, not just what this app shot. Deleting is limited to this app's own media; other entries tell you to delete them on the phone. Shots are published to the system album "CLK相机".
 - **Web console.** `http://IP:8765/ui`, works as soon as it is opened — no pairing code; multi-select zip download, bulk delete, swipeable viewer with preloading.
 - **BLE control.** A built-in GATT peripheral (service `7A1C0001-…`) lets the Mini Program pair, shoot, record and read album metadata; media still travels over HTTP.
 - **Pairing.** One scan binds the device and returns a long-lived token (rotatable, revocable); wrong PINs are rate-limited.
@@ -70,7 +70,7 @@ docs/              # protocol, requirements, design (zh + en)
 
 - `assembleDebug` passes (AGP 8.5.2 / Kotlin 1.9.24 / compileSdk 34).
 - 28 JVM tests pass: auth and pairing limits, 401s, album listing, Range 206/416, delete, settings validation, photo/record state machine, MJPEG framing, CORS, `?t=` auth, the built-in page, BLE protocol.
-- Real device (Lenovo TB322FC / Android 16): cold start with live preview, web login and multi-select, photo/video, delete propagation, remote shutter feedback, thumbnail opening the system gallery, no ANR when toggling the service.
+- Real device (Lenovo TB322FC / Android 16): cold start with live preview, web login and multi-select, photo/video, delete propagation, web album listing the whole device gallery (15 items incl. existing photos and videos), remote shutter feedback, thumbnail opening the system gallery, no ANR when toggling the service.
 
 ## Known limits
 

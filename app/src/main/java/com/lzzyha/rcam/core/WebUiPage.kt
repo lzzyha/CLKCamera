@@ -95,6 +95,7 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
     <button id="refresh" class="ghost">刷新</button>
   </div>
   <div class="galleryHead"><span>相册</span><span class="tools"><span id="count" class="muted"></span><button id="selMode" class="mini">多选</button></span></div>
+  <div id="ghint" class="hint hidden">现在只显示本机拍的。到相机 App 里允许「照片和视频」权限，这里就会列出整个图库。</div>
   <div id="grid" class="grid"></div>
   <div class="row"><button id="more" class="ghost hidden">加载更多</button></div>
 </section>
@@ -238,6 +239,7 @@ function pollStatus(){
     if (s.storageFreeBytes) parts.push('剩余 ' + (s.storageFreeBytes / 1073741824).toFixed(1) + ' GB');
     parts.push(rec ? '正在录像' : '待机');
     if (s.lastError) parts.push(s.lastError);
+    el('ghint').classList.toggle('hidden', s.galleryAvailable !== false);
     el('stat').textContent = parts.join(' · ');
     var rc = s.remoteCount || 0;
     el('remotePill').textContent = rc > 0 ? '遥控器已连接' : '遥控器未连接';
@@ -430,7 +432,7 @@ function deleteSelected(){
 }
 function deleteCurrent(){
   if (!currentId) return;
-  if (!confirm('删除 ' + currentId + ' ？')) return;
+  if (!confirm('删除 ' + ((items[viewerIndex] || {}).name || currentId) + ' ？')) return;
   api('/api/v1/media/' + encodeURIComponent(currentId), {method: 'DELETE'}).then(function(r){
     if (!r.ok) throw new Error('fail');
     toast('已删除');

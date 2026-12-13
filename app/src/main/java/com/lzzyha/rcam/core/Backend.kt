@@ -100,6 +100,16 @@ interface NodeBackend {
     fun mediaEntry(id: String): MediaEntry?
     fun mediaFile(id: String): File?
     fun mediaThumb(id: String): File?
+    /** Byte length of a media item, for items that are not plain files (system gallery). */
+    fun mediaLength(id: String): Long? = mediaFile(id)?.length()
+    fun mediaStream(id: String): java.io.InputStream? = mediaFile(id)?.inputStream()
+    fun mediaEtag(id: String): String? = null
+    /** True for items that came from the device gallery rather than our own captures. */
+    fun isSystemMedia(id: String): Boolean = false
+    /** Whether the gallery as a whole is readable (media permission granted). */
+    fun galleryAvailable(): Boolean = false
+    /** Newest item this camera produced, used for the on-screen thumbnail. */
+    fun lastCapture(): MediaEntry? = listMedia(0, 1).second.firstOrNull()
     fun deleteMedia(id: String): Boolean
     fun settings(): NodeSettings
     fun updateSettings(settings: NodeSettings)

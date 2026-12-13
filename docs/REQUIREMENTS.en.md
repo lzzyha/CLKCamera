@@ -39,12 +39,13 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 2. **Viewfinder.** Continuous MJPEG so the web console and iOS app see live frames.
 3. **Photo.** Three triggers — the on-device button, the web page, the BLE remote — all produce a photo, and the shot appears both in the app album and in the system gallery album "CLK相机".
 4. **Video.** Start/stop with an on-screen REC timer. Stop must be immediate: no multi-second freeze.
-5. **Album.** Newest first, thumbnails, original download, delete. Deleting must also remove the copy in the system gallery, leaving no broken entries.
-6. **Network.** Own hotspot by default, or share a router with the phone. The screen must show the current IP and port.
-7. **Pairing and auth.** One scan pairs the device and returns a long-lived token; wrong PINs are rate-limited; tokens can be revoked and rotated.
-8. **Two control channels.** HTTP for the web page and the native app; BLE for the Mini Program (which cannot reach LAN HTTP — see the design doc).
-9. **Visible state.** At a glance the screen shows whether the service is running, its address, and whether the remote and the web page are connected.
-10. **It should look like a camera.** Full-bleed preview, large shutter, record key, lens switch, torch, zoom steps, album entry at bottom left — not a pile of developer buttons.
+5. **Album.** Newest first, thumbnails, original download, delete. Deleting must also remove the copy in the system gallery, leaving no broken entries. The web view must show the **whole device gallery** — pre-existing photos, screenshots, downloads and videos, not only what this app captured.
+6. **Delete boundary.** Media captured by this app can be deleted (including the system-gallery copy). Anything else is view/download only; deleting it must say to do so on the phone.
+7. **Network.** Own hotspot by default, or share a router with the phone. The screen must show the current IP and port.
+8. **Pairing and auth.** One scan pairs the device and returns a long-lived token; wrong PINs are rate-limited; tokens can be revoked and rotated.
+9. **Two control channels.** HTTP for the web page and the native app; BLE for the Mini Program (which cannot reach LAN HTTP — see the design doc).
+10. **Visible state.** At a glance the screen shows whether the service is running, its address, and whether the remote and the web page are connected.
+11. **It should look like a camera.** Full-bleed preview, large shutter, record key, lens switch, torch, zoom steps, album entry at bottom left — not a pile of developer buttons.
 
 ### 4.2 Web console (`/ui`)
 
@@ -61,7 +62,7 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 3. After connecting: battery, connection state with signal strength, and counts of photos taken and clips recorded in this session.
 4. Coming back from the background must self-heal: probe first, then reconnect on a 1s → 2.5s → 5s → 8s → 12s ladder. Shutter and record stay disabled until reconnect succeeds, so a tap never silently does nothing.
 5. No album inside the Mini Program. Images over LAN HTTP are slow and awkward there; opening the web console is the better answer.
-6. A status line above the four capture buttons states whether you are in photo or video mode.
+7. A status line above the four capture buttons states whether you are in photo or video mode.
 
 ### 4.4 iOS remote (Y)
 

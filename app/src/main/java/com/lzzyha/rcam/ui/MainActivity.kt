@@ -87,11 +87,13 @@ class MainActivity : ComponentActivity() {
     private var previewAttached = false
     private var recTicking = false
     private var recStartedAt = 0L
+    private var galleryAsked = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
             val cameraGranted = result[Manifest.permission.CAMERA] ?: hasPermission(Manifest.permission.CAMERA)
-            if (cameraGranted) startNode() else toast("没有相机权限，无法拍照")
+            if (cameraGranted && !NodeState.running.value && !NodeState.starting.value) startNode()
+            render()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +123,20 @@ class MainActivity : ComponentActivity() {
         } else if (NodeState.running.value) {
             attachPreview()
         }
+        maybeAskGallery()
+    }
+
+    /** One-time ask so the web album can list every photo on the phone, not just our shots. */
+    private fun maybeAskGallery() {
+        if (galleryAsked) return
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        if (perms.all { hasPermission(it) }) return
+        galleryAsked = true
+        permissionLauncher.launch(perms.toTypedArray())
     }
 
     override fun onStop() {
@@ -873,6 +889,13 @@ class MainActivity : ComponentActivity() {
         val wanted = ArrayList<String>()
         wanted.add(Manifest.permission.CAMERA)
         wanted.add(Manifest.permission.RECORD_AUDIO)
+        // Reading the whole gallery is what makes the web album complete.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            wanted.add(Manifest.permission.READ_MEDIA_IMAGES)
+            wanted.add(Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            wanted.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             wanted.add(Manifest.permission.POST_NOTIFICATIONS)
             wanted.add(Manifest.permission.NEARBY_WIFI_DEVICES)

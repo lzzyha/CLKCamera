@@ -50,6 +50,11 @@ ui/       on-device screens (preview + settings)
 - `MediaRepository` keeps metadata newest-first and caches thumbnails separately.
 - Deletion removes both copies: the private file first, then the MediaStore row via `GalleryPublisher.remove` (matched by file name). Deleting only the former leaves broken tiles in the system gallery.
 - Bulk download is `GET /api/v1/media.zip?ids=`, streamed as it is built rather than assembled in memory.
+- The web UI (and every HTTP client) sees the **whole device gallery**, not just what this app shot: `GalleryRepository` queries MediaStore's `external/file` for `media_type in (image, video)`, newest first. Photos taken before this app existed, screenshots, downloads and other family photos all show up together.
+- Entries are distinguished by id prefix: `ms_<MediaStore id>` is a system gallery item, anything else is a private app album item. Thumbnails come from `loadThumbnail` and are cached in app-private storage; originals are streamed through `ContentResolver.openInputStream` with Range skip, so videos play while downloading.
+- Deletion is limited to rows the app owns (`OWNER_PACKAGE_NAME`). Other media returns 409 `read_only` with a hint to delete on the phone — a remote page should not be able to wipe someone else's photos.
+- Permission: Android 13+ needs `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`, requested once when the app comes to the foreground. Without it `/status` reports `galleryAvailable:false`, the web page shows a hint bar, and the album falls back to private items only.
+- Implementation trap: Android 11+ MediaProvider rejects `LIMIT/OFFSET` inside `sortOrder`. Appending it made the whole query throw, the exception was swallowed by `runCatching`, and the list came back empty. The query now sorts normally, skips `offset` while walking the cursor, and takes the total from `cursor.count`.
 
 ### 2.4 Auth
 
