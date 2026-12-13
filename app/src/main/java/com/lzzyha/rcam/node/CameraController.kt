@@ -19,6 +19,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -43,9 +44,14 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * CameraX wrapper that turns the phone into a headless camera node.
  *
- * Idle:  ImageAnalysis (MJPEG source) + ImageCapture (still photos)
- * Busy : VideoCapture only, because recording and analysis do not always coexist
+ * Idle:  Preview + ImageAnalysis (MJPEG source) + ImageCapture (still photos)
+ * Busy : Preview + VideoCapture, because recording and analysis do not always coexist
  *        on limited hardware.
+ *
+ * The [Preview] use case is created once and never unbound while the app is alive, so
+ * switching between idle and recording only swaps the other use cases. Rebuilding the
+ * whole session (unbindAll + bind) closes the camera and freezes the viewfinder for
+ * seconds on some tablets; keeping the preview bound avoids that gap entirely.
  */
 class CameraController(
     private val context: Context,
@@ -56,6 +62,15 @@ class CameraController(
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rcam-camera").apply { isDaemon = true }
     }
+
+    /**
+     * The video pipeline must not share [cameraExecutor]: stopRecording() waits on this thread
+     * for the Finalize event, so putting Recorder on the same executor deadlocks the stop for
+     * the whole timeout (measured 8s before this split).
+     */
+    private val videoExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rcam-video").apply { isDaemon = true }
+    }
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -63,6 +78,7 @@ class CameraController(
     var settings: NodeSettings = NodeSettings()
 
     private var provider: ProcessCameraProvider? = null
+    private var preview: Preview? = null
     private var imageAnalysis: ImageAnalysis? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
@@ -70,11 +86,19 @@ class CameraController(
     private var recording: Recording? = null
     private var recordingStartedAt = 0L
     private val finalizeLatch = AtomicReference<CountDownLatch?>(null)
+
+    private val boundUseCases = ArrayList<UseCase>()
+
     @Volatile
     private var finalizeEvent: VideoRecordEvent.Finalize? = null
 
     @Volatile
     var isRecording: Boolean = false
+        private set
+
+    /** True between "stop pressed" and "file finalized"; the UI shows a saving state. */
+    @Volatile
+    var isSaving: Boolean = false
         private set
 
     @Volatile
@@ -96,18 +120,34 @@ class CameraController(
 
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
         previewProvider = surfaceProvider
-        if (!isRecording) bindIdle()
+        preview?.let { runCatching { it.setSurfaceProvider(surfaceProvider) } }
+        if (!isRecording && !isSaving) rebindAsync(force = false)
     }
 
     fun detachPreview() {
         previewProvider = null
-        if (!isRecording) bindIdle()
+        if (!isRecording && !isSaving) rebindAsync(force = false)
+    }
+
+    /**
+     * Rebinding needs the main thread, so it can never be awaited from the main thread
+     * itself (that would deadlock for the whole timeout). UI callers use this fire-and-forget
+     * variant; the camera thread does the waiting.
+     */
+    private fun rebindAsync(force: Boolean) {
+        cameraExecutor.execute {
+            runCatching { bindIdleInternal(force) }.onFailure {
+                lastError = it.message ?: "camera bind failed"
+                errorSink(lastError)
+            }
+        }
     }
 
     /** Swaps front/back lens; returns true when the front lens is now active. */
     fun switchLens(): Boolean {
+        if (isRecording) return useFrontLens
         useFrontLens = !useFrontLens
-        if (!isRecording) bindIdle()
+        rebindAsync(force = true)
         return useFrontLens
     }
 
@@ -126,32 +166,40 @@ class CameraController(
 
     fun start() = onCamera {
         openProvider()
-        bindIdle()
+        bindIdleInternal(force = true)
     }
 
     fun stop() = onCamera {
-        recording?.close()
+        runCatching { recording?.close() }
         recording = null
         isRecording = false
-        onMain { provider?.unbindAll() }
+        isSaving = false
+        onMain {
+            provider?.unbindAll()
+            boundUseCases.clear()
+        }
+        preview = null
         provider = null
         imageAnalysis = null
         imageCapture = null
         videoCapture = null
+        camera = null
     }
 
     fun shutdown() {
         runCatching { stop() }
         cameraExecutor.shutdownNow()
+        videoExecutor.shutdownNow()
     }
 
     fun applySettings(updated: NodeSettings) = onCamera {
         settings = updated
-        if (!isRecording) bindIdle()
+        if (!isRecording && !isSaving) bindIdleInternal(force = true)
     }
 
     fun capturePhoto(target: File) = onCamera {
-        val capture = imageCapture ?: throw IllegalStateException("camera is busy (recording)")
+        if (isRecording) throw IllegalStateException("cannot take a photo while recording")
+        val capture = imageCapture ?: throw IllegalStateException("camera is busy")
         val options = ImageCapture.OutputFileOptions.Builder(target).build()
         val latch = CountDownLatch(1)
         var failure: String? = null
@@ -183,20 +231,18 @@ class CameraController(
             .setQualitySelector(
                 QualitySelector.from(qualityOf(settings.videoQuality), FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
             )
-            .setExecutor(cameraExecutor)
+            .setExecutor(videoExecutor)
             .build()
         val video = VideoCapture.withOutput(recorder)
 
+        // Swap ImageAnalysis/ImageCapture for VideoCapture; the preview keeps running.
         onMain {
-            cameraProvider.unbindAll()
-            val uses = ArrayList<androidx.camera.core.UseCase>()
-            buildPreview()?.let { uses.add(it) }
+            val uses = ArrayList<UseCase>()
+            ensurePreview()?.let { uses.add(it) }
             uses.add(video)
-            camera = cameraProvider.bindToLifecycle(lifecycleOwner, selector(cameraProvider), *uses.toTypedArray())
+            bindLocked(cameraProvider, uses, force = false)
         }
         videoCapture = video
-        imageAnalysis = null
-        imageCapture = null
 
         val pending = video.output.prepareRecording(context, FileOutputOptions.Builder(target).build())
         val prepared = if (settings.recordAudio && hasAudioPermission()) pending.withAudioEnabled() else pending
@@ -215,19 +261,34 @@ class CameraController(
 
     fun stopRecording(): Long = onCamera {
         val current = recording ?: throw IllegalStateException("not recording")
-        current.stop()
-        val latch = finalizeLatch.get()
-        latch?.await(10, TimeUnit.SECONDS)
-        isRecording = false
-        recording = null
-        val duration = SystemClock.elapsedRealtime() - recordingStartedAt
-        val event = finalizeEvent
-        videoCapture = null
-        bindIdle()
-        if (event != null && event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_NONE) {
-            throw IllegalStateException("recording finalize error ${event.error}")
+        isSaving = true
+        val t0 = SystemClock.elapsedRealtime()
+        try {
+            current.stop()
+            // Finalize may take a moment on slow storage, but the preview stays live
+            // because the Preview use case is never unbound.
+            val event = finalizeLatch.get()?.let { latch ->
+                latch.await(8, TimeUnit.SECONDS)
+                finalizeEvent
+            }
+            val stoppedAt = SystemClock.elapsedRealtime()
+            val duration = stoppedAt - recordingStartedAt
+            isRecording = false
+            recording = null
+            videoCapture = null
+            finalizeLatch.set(null)
+            bindIdleInternal(force = false, fromStop = true)
+            android.util.Log.i(
+                "RCam-Camera",
+                "record stop: stop()=${stoppedAt - t0}ms, rebind=${SystemClock.elapsedRealtime() - stoppedAt}ms",
+            )
+            if (event != null && event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_NONE) {
+                throw IllegalStateException("recording finalize error ${event.error}")
+            }
+            duration
+        } finally {
+            isSaving = false
         }
-        duration
     }
 
     private fun openProvider(): ProcessCameraProvider {
@@ -258,9 +319,18 @@ class CameraController(
             .build()
     }
 
-    private fun buildPreview(): Preview? {
-        val surface = previewProvider ?: return null
-        return Preview.Builder().build().also { it.setSurfaceProvider(surface) }
+    /** The preview use case is created once and reused for the whole session. */
+    private fun ensurePreview(): Preview? {
+        val surface = previewProvider ?: return preview
+        val existing = preview
+        if (existing != null) {
+            runCatching { existing.setSurfaceProvider(surface) }
+            return existing
+        }
+        return Preview.Builder().build().also {
+            it.setSurfaceProvider(surface)
+            preview = it
+        }
     }
 
     private fun facing(info: CameraInfo): Int? = runCatching { info.lensFacing }.getOrNull()
@@ -273,59 +343,82 @@ class CameraController(
         return analysis.build().also { it.setAnalyzer(cameraExecutor) { image -> analyze(image) } }
     }
 
-    private fun bindIdle() {
+    fun bindIdle(force: Boolean = false) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            rebindAsync(force)
+            return
+        }
+        onCamera { bindIdleInternal(force) }
+    }
+
+    private fun bindIdleInternal(force: Boolean, fromStop: Boolean = false) {
+        if (isRecording) return
+        if (isSaving && !fromStop) return
         val cameraProvider = openProvider()
         val width = settings.previewWidth.coerceIn(480, 1920)
         val height = (width * 3) / 4
 
-        val capture = ImageCapture.Builder()
+        val capture = imageCapture ?: ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(settings.photoQuality)
             .build()
+        val analysis = imageAnalysis ?: buildAnalysis(width, height)
 
-        val analysis = buildAnalysis(width, height)
-        val preview = buildPreview()
-
-        // CameraX requires bind/unbind on the main thread.
         val bound = runCatching {
             onMain {
-                val cameraSelector = selector(cameraProvider)
-                cameraProvider.unbindAll()
-                val uses = ArrayList<androidx.camera.core.UseCase>()
-                preview?.let { uses.add(it) }
+                val uses = ArrayList<UseCase>()
+                ensurePreview()?.let { uses.add(it) }
                 uses.add(analysis)
                 uses.add(capture)
-                camera = cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, *uses.toTypedArray())
+                bindLocked(cameraProvider, uses, force)
             }
-        }.isSuccess || runCatching {
+        }.isSuccess
+
+        val ok = bound || runCatching {
             onMain {
-                val cameraSelector = selector(cameraProvider)
-                cameraProvider.unbindAll()
                 // Retry without a requested resolution when the size is unsupported.
                 val fallbackAnalysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
                 fallbackAnalysis.setAnalyzer(cameraExecutor) { image -> analyze(image) }
-                val retryPreview = buildPreview()
-                val uses = ArrayList<androidx.camera.core.UseCase>()
-                retryPreview?.let { uses.add(it) }
+                val uses = ArrayList<UseCase>()
+                ensurePreview()?.let { uses.add(it) }
                 uses.add(fallbackAnalysis)
                 uses.add(capture)
-                camera = cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, *uses.toTypedArray())
+                bindLocked(cameraProvider, uses, force = true)
                 imageAnalysis = fallbackAnalysis
             }
         }.isSuccess
 
-        if (!bound) {
+        if (!ok) {
             lastError = "无法绑定相机（设备不支持所需用例）"
             errorSink(lastError)
             return
         }
-        if (imageAnalysis == null) imageAnalysis = analysis
         imageCapture = capture
         videoCapture = null
         lastError = ""
+    }
+
+    /**
+     * Diffs the requested use cases against what is already bound and only adds/removes the
+     * difference, so a shared [Preview] survives every idle <-> recording switch.
+     * Must run on the main thread.
+     */
+    private fun bindLocked(provider: ProcessCameraProvider, uses: List<UseCase>, force: Boolean) {
+        if (force) {
+            provider.unbindAll()
+        } else {
+            val stale = boundUseCases.filter { old -> uses.none { it === old } }
+            if (stale.isNotEmpty()) provider.unbind(*stale.toTypedArray())
+        }
+        val added = if (force) uses else uses.filter { new -> boundUseCases.none { it === new } }
+        if (added.isNotEmpty()) {
+            camera = provider.bindToLifecycle(lifecycleOwner, selector(provider), *added.toTypedArray())
+        }
+        boundUseCases.clear()
+        boundUseCases.addAll(uses)
     }
 
     private fun analyze(image: ImageProxy) {

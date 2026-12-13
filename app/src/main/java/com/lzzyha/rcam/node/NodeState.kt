@@ -20,6 +20,9 @@ object NodeState {
     val error = MutableStateFlow("")
     val frameCount = MutableStateFlow(0L)
     val recording = MutableStateFlow(false)
+
+    /** True while a just-stopped clip is being finalized, so the UI can show "saving". */
+    val recordingSaving = MutableStateFlow(false)
     val bleOn = MutableStateFlow(false)
     val bleError = MutableStateFlow("")
 }

@@ -53,9 +53,12 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var statusView: TextView
     private lateinit var recBadge: TextView
-    private lateinit var shutter: TextView
-    private lateinit var recordButton: TextView
-    private lateinit var torchButton: TextView
+    private lateinit var shutter: FrameLayout
+    private lateinit var shutterGlyph: GlyphView
+    private lateinit var recordButton: FrameLayout
+    private lateinit var recordGlyph: GlyphView
+    private lateinit var torchButton: FrameLayout
+    private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
 
     private lateinit var pinView: TextView
@@ -145,14 +148,35 @@ class MainActivity : ComponentActivity() {
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(10))
-            setBackgroundColor(0x66100820)
+            setPadding(dp(20), dp(16), dp(16), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xB3000000.toInt(), 0x00000000),
+            )
         }
         statusView = text("正在启动…", 13f, true, Gravity.START).apply { setTextColor(Color.WHITE) }
         top.addView(statusView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        torchButton = pill("手电") { toggleTorch() }
-        top.addView(torchButton)
-        top.addView(pill("远程控制") { showInfo(true) })
+
+        torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
+        torchButton = FrameLayout(this).apply {
+            background = ovalBg(0x1FFFFFFF)
+            setOnClickListener { toggleTorch() }
+            applyRipple(this)
+            isClickable = true
+        }
+        torchButton.addView(torchGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        val torchParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
+        top.addView(torchButton, torchParams)
+
+        val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.REMOTE; tint = Color.WHITE }
+        val remoteButton = FrameLayout(this).apply {
+            background = ovalBg(0x1FFFFFFF)
+            setOnClickListener { showInfo(true) }
+            isClickable = true
+            applyRipple(this)
+        }
+        remoteButton.addView(remoteGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        top.addView(remoteButton, LinearLayout.LayoutParams(dp(44), dp(44)))
         layer.addView(
             top,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
@@ -160,43 +184,85 @@ class MainActivity : ComponentActivity() {
 
         recBadge = text("● REC 00:00", 15f, true, Gravity.CENTER).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x99C2185B.toInt())
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0x99C2185B.toInt())
+            }
+            setPadding(dp(16), dp(6), dp(16), dp(6))
             visibility = View.GONE
         }
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(58) }
+        ).apply { topMargin = dp(62) }
         layer.addView(recBadge, badgeParams)
 
-        // bottom bar: gallery | shutter | record | flip
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(22))
-            setBackgroundColor(0xB3100820.toInt())
+        // bottom bar: gallery (left) · shutter + record (center) · lens swap (right)
+        val bottom = FrameLayout(this).apply {
+            setPadding(dp(20), dp(16), dp(20), dp(28))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0xE6100820.toInt(), 0x00000000),
+            )
         }
         galleryThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(0xFF241540.toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(0xFF241540.toInt())
+                setStroke(dp(1), 0x33FFFFFF)
+            }
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
+                }
+            }
+            clipToOutline = true
             setOnClickListener { openLastMedia() }
         }
-        bottom.addView(galleryThumb, LinearLayout.LayoutParams(dp(54), dp(54)))
+        val galleryParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.START or Gravity.CENTER_VERTICAL)
+        bottom.addView(galleryThumb, galleryParams)
 
-        shutter = circleButton("拍照", 0xFF7A2BD6.toInt()) { capturePhoto() }
-        val shutterParams = LinearLayout.LayoutParams(dp(76), dp(76)).apply { leftMargin = dp(16); rightMargin = dp(8) }
-        bottom.addView(shutter, shutterParams)
+        val flipGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLIP; tint = Color.WHITE }
+        val flipButton = FrameLayout(this).apply {
+            background = ovalBg(0x1FFFFFFF)
+            setOnClickListener { switchLens() }
+            isClickable = true
+            applyRipple(this)
+        }
+        flipButton.addView(flipGlyph, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
+        val flipParams = FrameLayout.LayoutParams(dp(46), dp(46), Gravity.END or Gravity.CENTER_VERTICAL)
+        bottom.addView(flipButton, flipParams)
 
-        recordButton = circleButton("录像", 0xFF44106B.toInt()) { toggleRecording() }
-        bottom.addView(recordButton, LinearLayout.LayoutParams(dp(62), dp(62)))
+        val cluster = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        shutterGlyph = GlyphView(this).apply { kind = GlyphView.Kind.SHUTTER; tint = Color.WHITE }
+        shutter = FrameLayout(this).apply {
+            background = ovalBg(0x14FFFFFF)
+            setOnClickListener { capturePhoto() }
+            isClickable = true
+            applyRipple(this)
+        }
+        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER))
+        cluster.addView(shutter, LinearLayout.LayoutParams(dp(88), dp(88)))
 
-        val flip = pill("翻转") { switchLens() }
-        val flipParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            .apply { leftMargin = dp(12) }
-        bottom.addView(flip, flipParams)
+        recordGlyph = GlyphView(this).apply { kind = GlyphView.Kind.RECORD; tint = 0xFFFF4D6D.toInt() }
+        recordButton = FrameLayout(this).apply {
+            background = ovalBg(0x1FFFFFFF, 1, 0x66FFFFFF)
+            setOnClickListener { toggleRecording() }
+            isClickable = true
+            applyRipple(this)
+        }
+        recordButton.addView(recordGlyph, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+        cluster.addView(recordButton, LinearLayout.LayoutParams(dp(66), dp(66)).apply { leftMargin = dp(18) })
 
+        bottom.addView(
+            cluster,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
         layer.addView(
             bottom,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
@@ -336,7 +402,8 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.error.collect { render() } }
                 launch { NodeState.bleOn.collect { render() } }
                 launch { NodeState.bleError.collect { render() } }
-                launch { NodeState.recording.collect { renderRecording() } }
+                launch { NodeState.recording.collect { render(); renderRecording() } }
+                launch { NodeState.recordingSaving.collect { render(); renderRecording() } }
             }
         }
         lifecycleScope.launch {
@@ -355,7 +422,10 @@ class MainActivity : ComponentActivity() {
 
     private fun render() {
         val running = NodeState.running.value
+        val saving = NodeState.recordingSaving.value
         statusView.text = when {
+            saving -> "正在保存录像…"
+            NodeState.recording.value -> "录制中"
             running -> "服务运行中 · ${NodeState.ip.value}:${NodeState.port.value}"
             NodeState.starting.value -> "正在启动…"
             else -> "服务未启动"
@@ -407,9 +477,16 @@ class MainActivity : ComponentActivity() {
 
     private fun renderRecording() {
         val recording = NodeState.recording.value
+        val saving = NodeState.recordingSaving.value
+
         recBadge.visibility = if (recording) View.VISIBLE else View.GONE
-        recordButton.text = if (recording) "停止" else "录像"
-        recordButton.background = ovalBg(if (recording) 0xFFD81B60.toInt() else 0xFF44106B.toInt())
+        recordGlyph.kind = if (recording) GlyphView.Kind.STOP else GlyphView.Kind.RECORD
+        recordGlyph.tint = if (recording) Color.WHITE else 0xFFFF4D6D.toInt()
+        recordButton.background = ovalBg(if (recording) 0xFFE5243F.toInt() else 0x1FFFFFFF, if (recording) 0 else 1, 0x66FFFFFF)
+        // Dim only while the clip is being finalized; taps are ignored in that window.
+        recordButton.alpha = if (saving) 0.45f else 1f
+        shutter.alpha = if (saving) 0.45f else 1f
+
         if (recording) {
             if (!recTicking) {
                 recTicking = true
@@ -463,17 +540,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Stop is acknowledged in the UI on the spot (badge off, button dimmed to "saving"),
+     * then the service finalizes the clip in the background. Starting behaves the same way
+     * so a double tap cannot fire two commands.
+     */
     private fun toggleRecording() {
         val service = CameraServerService.current ?: run {
             toast("服务还没起来")
             return
         }
+        if (NodeState.recordingSaving.value) return
+        val stopping = NodeState.recording.value
+        if (stopping) {
+            NodeState.recording.value = false
+        }
         lifecycleScope.launch {
             val started = withContext(Dispatchers.IO) { service.toggleRecording() }
-            toast(if (started) "开始录像" else "录像已保存")
-            if (!started) refreshThumb()
+            if (stopping) {
+                refreshThumb()
+                toast("录像已保存")
+            } else if (started) {
+                toast("开始录像")
+            } else {
+                toast("录像没启动起来")
+            }
         }
     }
+
 
     private fun switchLens() {
         val service = CameraServerService.current ?: return
@@ -492,7 +586,9 @@ class MainActivity : ComponentActivity() {
         val service = CameraServerService.current ?: return
         val next = !service.isTorchOn()
         val ok = service.setTorch(next)
-        torchButton.text = if (ok && next) "关手电" else "手电"
+        val on = ok && next
+        torchGlyph.tint = if (on) 0xFFFFC857.toInt() else Color.WHITE
+        torchButton.background = ovalBg(if (on) 0x33FFC857 else 0x1FFFFFFF)
         if (!ok && next) toast("这台设备没有闪光灯")
     }
 
@@ -619,19 +715,23 @@ class MainActivity : ComponentActivity() {
         setOnClickListener { onClick() }
     }
 
-    private fun circleButton(label: String, color: Int, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        setTypeface(typeface, android.graphics.Typeface.BOLD)
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        background = ovalBg(color)
-        setOnClickListener { onClick() }
-    }
-
-    private fun ovalBg(color: Int): GradientDrawable = GradientDrawable().apply {
+    private fun ovalBg(color: Int, strokeWidth: Int = 0, strokeColor: Int = 0): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(color)
+        if (strokeWidth > 0) setStroke(dp(strokeWidth), strokeColor)
+    }
+
+    /** Round ripple on top of the translucent circle, so taps feel like a real camera app. */
+    private fun applyRipple(view: FrameLayout) {
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        view.foreground = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x33FFFFFF),
+            null,
+            mask,
+        )
     }
 
     private fun space(dpValue: Int): View = View(this).apply {
@@ -642,3 +742,4 @@ class MainActivity : ComponentActivity() {
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 }
+

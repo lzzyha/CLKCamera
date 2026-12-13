@@ -1,0 +1,137 @@
+package com.lzzyha.rcam.ui
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.view.View
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Vector-free icon painter for the camera UI, so shutter / record / lens / torch read as
+ * icons instead of Chinese labels and stay pixel-crisp at any size.
+ */
+class GlyphView(context: Context) : View(context) {
+
+    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE }
+
+    var kind: Kind = Kind.SHUTTER
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var tint: Int = Color.WHITE
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val solid = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val path = Path()
+    private val rect = RectF()
+
+    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+
+    override fun onDraw(canvas: Canvas) {
+        val size = minOf(width, height).toFloat()
+        if (size <= 0f) return
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = size / 2f
+        ring.color = tint
+        solid.color = tint
+
+        when (kind) {
+            Kind.SHUTTER -> {
+                ring.strokeWidth = dp(2.6f)
+                canvas.drawCircle(cx, cy, r * 0.90f, ring)
+                canvas.drawCircle(cx, cy, r * 0.62f, solid)
+            }
+
+            Kind.RECORD -> canvas.drawCircle(cx, cy, r * 0.44f, solid)
+
+            Kind.STOP -> {
+                val side = r * 0.96f
+                rect.set(cx - side / 2f, cy - side / 2f, cx + side / 2f, cy + side / 2f)
+                canvas.drawRoundRect(rect, side * 0.26f, side * 0.26f, solid)
+            }
+
+            Kind.FLIP -> {
+                arcWithHead(canvas, cx, cy, r * 0.74f, 200f, 108f)
+                arcWithHead(canvas, cx, cy, r * 0.74f, 20f, 108f)
+            }
+
+            Kind.FLASH -> drawBolt(canvas, cx, cy, r)
+
+            Kind.REMOTE -> drawRemote(canvas, cx, cy, r)
+        }
+    }
+
+    /** Circular arrow: the stroke carries the motion, a small triangle marks the tip. */
+    private fun arcWithHead(canvas: Canvas, cx: Float, cy: Float, radius: Float, start: Float, sweep: Float) {
+        ring.strokeWidth = dp(1.9f)
+        rect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+        canvas.drawArc(rect, start, sweep, false, ring)
+
+        val end = Math.toRadians((start + sweep).toDouble())
+        val ex = cx + radius * cos(end).toFloat()
+        val ey = cy + radius * sin(end).toFloat()
+        val sign = if (sweep >= 0f) 1f else -1f
+        val tx = -sin(end).toFloat() * sign
+        val ty = cos(end).toFloat() * sign
+        val len = radius * 0.36f
+        val half = radius * 0.26f
+
+        path.reset()
+        path.moveTo(ex + tx * len, ey + ty * len)
+        path.lineTo(ex - ty * half, ey + tx * half)
+        path.lineTo(ex + ty * half, ey - tx * half)
+        path.close()
+        canvas.drawPath(path, solid)
+    }
+
+    private fun drawBolt(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        path.reset()
+        path.moveTo(cx + r * 0.14f, cy - r * 0.92f)
+        path.lineTo(cx - r * 0.52f, cy + r * 0.10f)
+        path.lineTo(cx - r * 0.04f, cy + r * 0.10f)
+        path.lineTo(cx - r * 0.16f, cy + r * 0.92f)
+        path.lineTo(cx + r * 0.52f, cy - r * 0.16f)
+        path.lineTo(cx + r * 0.04f, cy - r * 0.16f)
+        path.close()
+        canvas.drawPath(path, solid)
+    }
+
+    /** Three finder squares plus a data block: reads as "open the remote page / QR". */
+    private fun drawRemote(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        val s = r * 0.46f
+        val gap = r * 0.72f
+        ring.strokeWidth = dp(1.8f)
+        val corners = listOf(
+            floatArrayOf(cx - gap - s / 2f, cy - gap - s / 2f),
+            floatArrayOf(cx + gap - s / 2f, cy - gap - s / 2f),
+            floatArrayOf(cx - gap - s / 2f, cy + gap - s / 2f),
+        )
+        for (c in corners) {
+            rect.set(c[0], c[1], c[0] + s, c[1] + s)
+            canvas.drawRoundRect(rect, s * 0.22f, s * 0.22f, ring)
+        }
+        val dot = r * 0.11f
+        canvas.drawCircle(cx + gap, cy + gap - dot, dot, solid)
+        rect.set(cx + gap - dot * 2f, cy + gap - dot * 2f, cx + gap + dot * 2f, cy + gap + dot * 2f)
+        canvas.drawRoundRect(rect, dot, dot, solid)
+    }
+}

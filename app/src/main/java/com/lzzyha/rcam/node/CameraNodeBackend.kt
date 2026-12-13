@@ -126,19 +126,27 @@ class CameraNodeBackend(
         controller.startRecording(file)
         recordingFile = file
         recordingStartedAt = SystemClock.elapsedRealtime()
+        NodeState.recordingSaving.value = false
         NodeState.recording.value = true
         return true
     }
 
     override fun stopRecording(): MediaEntry? {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
-        val duration = controller.stopRecording()
+        // Flip the UI immediately: the badge disappears and the button shows "saving"
+        // while CameraX finalizes the file, instead of looking frozen.
         NodeState.recording.value = false
-        val file = recordingFile ?: return null
-        recordingFile = null
-        media.refresh()
-        val entry = media.entry(file.name) ?: return null
-        return entry.copy(durationMs = if (entry.durationMs > 0) entry.durationMs else duration)
+        NodeState.recordingSaving.value = true
+        try {
+            val duration = controller.stopRecording()
+            val file = recordingFile ?: return null
+            recordingFile = null
+            media.refresh()
+            val entry = media.entry(file.name) ?: return null
+            return entry.copy(durationMs = if (entry.durationMs > 0) entry.durationMs else duration)
+        } finally {
+            NodeState.recordingSaving.value = false
+        }
     }
 
     override fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> = media.list(offset, limit)
