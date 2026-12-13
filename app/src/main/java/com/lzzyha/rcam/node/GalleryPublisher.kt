@@ -47,16 +47,27 @@ object GalleryPublisher {
         return uri
     }
 
-    /** Finds the MediaStore item we published for a capture name. */
+    /**
+     * Deletes the copy we published for [name] from MediaStore, so removing a capture in
+     * the app does not leave an orphan behind in the system gallery. Returns true when an
+     * item belonging to our album was actually removed.
+     */
+    fun remove(context: Context, name: String): Boolean {
+        val uri = find(context, name) ?: return false
+        return runCatching { context.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+    }
+
+    /** Finds the MediaStore item we published for a capture name (only inside our album). */
     fun find(context: Context, name: String): Uri? {
         val resolver = context.contentResolver
+        val album = "%/" + ALBUM + "%"
         for (collection in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
             runCatching {
                 resolver.query(
                     collection,
                     arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
-                    arrayOf(name),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                    arrayOf(name, album),
                     "${MediaStore.MediaColumns.DATE_ADDED} DESC",
                 )?.use { cursor ->
                     if (cursor.moveToFirst()) {

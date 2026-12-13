@@ -151,7 +151,11 @@ JPEG 缩略图（长边 420px），带 `ETag`，支持 `If-None-Match` → 304�
 
 ### DELETE /api/v1/media/{id}
 
-204，无 body。
+204，无 body。同时会删掉发布到系统相册的同名副本（`Pictures/CLK相机`、`Movies/CLK相机` 下的 MediaStore 记录），避免留下孤儿文件。
+
+### GET /api/v1/media.zip?ids=a,b,c
+
+按 `ids` 逐个把原始文件流式打进一个 zip，返回 `Content-Type: application/zip` + `Content-Disposition: attachment; filename="CLK_<时间戳>.zip"`。服务端不落临时文件，因此响应没有 `Content-Length`，靠 `Connection: close` 结束。`ids` 用英文逗号分隔，token 可走 `?t=`。
 
 ### GET / PUT /api/v1/settings
 

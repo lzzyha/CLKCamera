@@ -167,7 +167,12 @@ class CameraNodeBackend(
 
     override fun mediaThumb(id: String): File? = media.thumb(id)
 
-    override fun deleteMedia(id: String): Boolean = media.delete(id)
+    override fun deleteMedia(id: String): Boolean {
+        val removed = media.delete(id)
+        // Keep the system gallery in sync: drop the copy we published for this capture.
+        if (removed) runCatching { GalleryPublisher.remove(context, id) }
+        return removed
+    }
 
     override fun settings(): NodeSettings = settingsCache
 
