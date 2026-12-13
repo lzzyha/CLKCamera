@@ -194,7 +194,7 @@ Field-level detail is in [PROTOCOL.md](PROTOCOL.md) section 6.
 ## 10. Repositories
 
 - `CLKCamera` — camera app (this repo), including the web console.
-- `CLKMiniapp` — WeChat Mini Program.
+- `CLKCameraMiniapp` — WeChat Mini Program.
 - `RmtCameraY` — iOS remote.
 
 ```
