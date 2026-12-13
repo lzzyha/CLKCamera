@@ -68,7 +68,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var zoomRow: LinearLayout
 
     private lateinit var addressView: TextView
-    private lateinit var linkView: TextView
+    private lateinit var remoteChip: TextView
+    private lateinit var webChip: TextView
     private lateinit var hotspotView: TextView
     private lateinit var bleView: TextView
     private lateinit var errorView: TextView
@@ -180,17 +181,25 @@ class MainActivity : ComponentActivity() {
             )
         }
         statusView = text("正在启动…", 13f, true, Gravity.START).apply { setTextColor(Color.WHITE) }
-        linkView = text("遥控器：未连接 · 网页端：未连接", 11f, false, Gravity.START).apply {
-            setTextColor(0xCCFFFFFF.toInt())
+        // Two separate chips instead of one bare line: over a bright scene the plain
+        // text disappeared, and a packed pill also reads as a single status.
+        remoteChip = linkChip()
+        webChip = linkChip()
+        val linkRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(remoteChip)
+            addView(webChip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = dp(6) })
         }
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(statusView, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
-            addView(linkView, LinearLayout.LayoutParams(
+            addView(linkRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(2) })
+            ).apply { topMargin = dp(4) })
         }
         top.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -369,18 +378,27 @@ class MainActivity : ComponentActivity() {
         return layer
     }
 
-    /** 预览页状态行的「● 遥控器：… · ● 网页端：…」，已连接用绿点、未连接用灰点。 */
-    private fun linkStatus(): CharSequence {
-        val remoteOn = NodeState.remoteCount.value > 0
-        val webOn = WebPresence.active()
-        val sb = android.text.SpannableStringBuilder()
-        appendLink(sb, "遥控器", remoteOn)
-        sb.append("  ·  ")
-        appendLink(sb, "网页端", webOn)
-        return sb
+    /** A small translucent pill behind one status line, so it stays readable on any scene. */
+    private fun linkChip(): TextView = TextView(this).apply {
+        textSize = 11f
+        setTextColor(0xF2FFFFFF.toInt())
+        includeFontPadding = false
+        background = GradientDrawable().apply {
+            cornerRadius = dp(7).toFloat()
+            setColor(0x73000000)
+            setStroke(dp(1), 0x30FFFFFF)
+        }
+        setPadding(dp(8), dp(3), dp(8), dp(3))
     }
 
-    private fun appendLink(sb: android.text.SpannableStringBuilder, label: String, on: Boolean) {
+    /** 预览页的两枚状态胶囊：「遥控器：● 已连接」「网页端：● 已连接」。 */
+    private fun refreshLink() {
+        fillChip(remoteChip, "遥控器", NodeState.remoteCount.value > 0)
+        fillChip(webChip, "网页端", WebPresence.active())
+    }
+
+    private fun fillChip(chip: TextView, label: String, on: Boolean) {
+        val sb = android.text.SpannableStringBuilder()
         sb.append(label).append("：")
         val start = sb.length
         sb.append("● ")
@@ -389,6 +407,7 @@ class MainActivity : ComponentActivity() {
             start, start + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
         )
         sb.append(if (on) "已连接" else "未连接")
+        chip.text = sb
     }
 
     /** Rebuilds the 0.5x/1x/3x pills from the camera's actual zoom range. */
@@ -563,7 +582,7 @@ class MainActivity : ComponentActivity() {
             NodeState.starting.value -> "正在启动…"
             else -> "服务未启动"
         }
-        linkView.text = linkStatus()
+        refreshLink()
         if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
             previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
         }
