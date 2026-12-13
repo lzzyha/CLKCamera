@@ -1,0 +1,370 @@
+package com.lzzyha.rcam.core
+
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.util.Locale
+
+/**
+ * The complete HTTP API of the camera node (program A).
+ *
+ * The class is Android free on purpose: it can be exercised from plain JVM unit
+ * tests with a fake [NodeBackend], which is how the protocol is verified here.
+ */
+class ApiRoutes(
+    private val backend: NodeBackend,
+    private val auth: AuthManager,
+) {
+    private val router = Router()
+
+    init {
+        register()
+    }
+
+    fun handle(request: HttpRequest): HttpResponse {
+        if (request.method == "OPTIONS") {
+            return HttpResponse(204, linkedMapOf(
+                "Access-Control-Allow-Origin" to "*",
+                "Access-Control-Allow-Methods" to "GET, POST, PUT, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers" to "Authorization, Content-Type, X-RCam-Token, Range",
+                "Access-Control-Max-Age" to "600",
+            ))
+        }
+        return router.dispatch(request)
+    }
+
+    private fun register() {
+        router.get("/") {
+            _, _ -> HttpResponse.text(200, "RCam-A ${backend.appVersion}\nCamera node is running.\n")
+        }
+
+        router.get("/health") {
+            _, _ -> HttpResponse.json(200, Json.obj(
+                "status" to "ok",
+                "name" to backend.deviceInfo().deviceName,
+                "version" to backend.appVersion,
+            ))
+        }
+
+        router.get("/api/v1/info") { req, _ ->
+            authed(req) {
+                val info = backend.deviceInfo()
+                HttpResponse.json(200, Json.obj(
+                    "deviceId" to info.deviceId,
+                    "deviceName" to info.deviceName,
+                    "model" to info.model,
+                    "androidVersion" to info.androidVersion,
+                    "appVersion" to info.appVersion,
+                    "port" to info.port,
+                    "ip" to info.ip,
+                    "wifiMode" to info.wifiMode,
+                    "ssid" to info.ssid,
+                    "capabilities" to Json.rawArr(listOf("preview", "photo", "video", "gallery", "settings", "hotspot", "delete")),
+                ))
+            }
+        }
+
+        router.post("/api/v1/pair") { req, _ ->
+            val body = JsonParse.flatObject(req.bodyText())
+            val pin = body["pin"] ?: req.param("pin") ?: ""
+            when (auth.pair(pin)) {
+                PairOutcome.OK -> {
+                    val info = backend.deviceInfo()
+                    HttpResponse.json(200, Json.obj(
+                        "token" to auth.currentToken(),
+                        "deviceId" to info.deviceId,
+                        "deviceName" to info.deviceName,
+                        "appVersion" to info.appVersion,
+                    ))
+                }
+                PairOutcome.BAD_PIN -> HttpResponse.error(401, "invalid_pin", "pairing code rejected")
+                PairOutcome.RATE_LIMITED -> HttpResponse.error(429, "rate_limited", "too many pairing attempts, wait a minute")
+            }
+        }
+
+        router.post("/api/v1/auth/rotate") { req, _ ->
+            authed(req) {
+                HttpResponse.json(200, Json.obj("token" to auth.rotateToken()))
+            }
+        }
+
+        router.get("/api/v1/pairing") { req, _ ->
+            authed(req) {
+                val hotspot = backend.hotspotState()
+                HttpResponse.json(200, Json.obj(
+                    "pin" to auth.currentPin(),
+                    "qr" to backend.pairingQr(),
+                    "hotspot" to hotspot.toJson(),
+                    "ip" to backend.deviceInfo().ip,
+                    "port" to backend.deviceInfo().port,
+                ))
+            }
+        }
+
+        router.post("/api/v1/pairing/refresh") { req, _ ->
+            authed(req) {
+                auth.newPinNow()
+                HttpResponse.json(200, Json.obj(
+                    "pin" to auth.currentPin(),
+                    "qr" to backend.pairingQr(),
+                ))
+            }
+        }
+
+        router.get("/api/v1/status") { req, _ ->
+            authed(req) {
+                val s = backend.status()
+                HttpResponse.json(200, Json.obj(
+                    "state" to s.state,
+                    "recordingMs" to s.recordingMs,
+                    "battery" to s.batteryPercent,
+                    "storageFreeBytes" to s.storageFreeBytes,
+                    "previewFrames" to s.previewFrames,
+                    "lastError" to s.lastError,
+                ))
+            }
+        }
+
+        router.get("/api/v1/preview.mjpg") { req, _ -> preview(req) }
+
+        router.get("/api/v1/preview.jpg") { req, _ ->
+            authed(req) {
+                val frame = backend.currentFrame()
+                    ?: return@authed HttpResponse.error(503, "preview_unavailable", "no frame captured yet")
+                HttpResponse(200, linkedMapOf(
+                    "Content-Type" to "image/jpeg",
+                    "Content-Length" to frame.data.size.toString(),
+                ), frame.data)
+            }
+        }
+
+        router.post("/api/v1/photo") { req, _ ->
+            authed(req) {
+                try {
+                    val entry = backend.capturePhoto()
+                    HttpResponse.json(201, Json.obj("media" to Json.raw(entry.toJson())))
+                } catch (e: IllegalStateException) {
+                    HttpResponse.error(409, "busy", e.message ?: "camera busy")
+                } catch (e: Exception) {
+                    HttpResponse.error(500, "capture_failed", e.message ?: "capture failed")
+                }
+            }
+        }
+
+        router.post("/api/v1/record/start") { req, _ ->
+            authed(req) {
+                try {
+                    if (!backend.startRecording()) {
+                        HttpResponse.error(409, "busy", "already recording or camera unavailable")
+                    } else {
+                        HttpResponse.json(200, Json.obj("state" to "recording"))
+                    }
+                } catch (e: IllegalStateException) {
+                    HttpResponse.error(409, "busy", e.message ?: "camera busy")
+                } catch (e: Exception) {
+                    HttpResponse.error(500, "record_failed", e.message ?: "could not start recording")
+                }
+            }
+        }
+
+        router.post("/api/v1/record/stop") { req, _ ->
+            authed(req) {
+                try {
+                    val entry = backend.stopRecording()
+                    if (entry == null) {
+                        HttpResponse.error(409, "not_recording", "no recording in progress")
+                    } else {
+                        HttpResponse.json(200, Json.obj(
+                            "media" to Json.raw(entry.toJson()),
+                            "durationMs" to entry.durationMs,
+                        ))
+                    }
+                } catch (e: Exception) {
+                    HttpResponse.error(500, "record_failed", e.message ?: "could not stop recording")
+                }
+            }
+        }
+
+        router.get("/api/v1/media") { req, _ ->
+            authed(req) {
+                val offset = req.paramInt("offset", 0).coerceAtLeast(0)
+                val limit = req.paramInt("limit", 60).coerceIn(1, 200)
+                val (total, items) = backend.listMedia(offset, limit)
+                HttpResponse.json(200, Json.obj(
+                    "total" to total,
+                    "offset" to offset,
+                    "limit" to limit,
+                    "items" to Json.rawArr(items.map { Json.raw(it.toJson()) }),
+                ))
+            }
+        }
+
+        router.get("/api/v1/media/:id") { req, params ->
+            authed(req) {
+                val entry = backend.mediaEntry(params["id"] ?: "")
+                    ?: return@authed HttpResponse.error(404, "not_found", "unknown media id")
+                HttpResponse.json(200, Json.obj("media" to Json.raw(entry.toJson())))
+            }
+        }
+
+        router.get("/api/v1/media/:id/thumb") { req, params ->
+            authed(req) {
+                val id = params["id"] ?: ""
+                val file = backend.mediaThumb(id)
+                    ?: return@authed HttpResponse.error(404, "not_found", "no thumbnail for $id")
+                val etag = "${file.length()}-${file.lastModified()}"
+                if (req.header("if-none-match") == "\"$etag\"") {
+                    return@authed HttpResponse(304, linkedMapOf("ETag" to "\"$etag\""))
+                }
+                HttpServer.fileResponse(file, null, "image/jpeg", etag)
+            }
+        }
+
+        router.get("/api/v1/media/:id/file") { req, params ->
+            authed(req) {
+                val id = params["id"] ?: ""
+                val entry = backend.mediaEntry(id)
+                    ?: return@authed HttpResponse.error(404, "not_found", "unknown media id")
+                val file = backend.mediaFile(id)
+                    ?: return@authed HttpResponse.error(404, "not_found", "file missing")
+                val etag = "${entry.size}-${file.lastModified()}"
+                val header = req.header("if-none-match")
+                if (header == "\"$etag\"" && req.header("range") == null) {
+                    return@authed HttpResponse(304, linkedMapOf("ETag" to "\"$etag\""))
+                }
+                val range = ByteRange.parse(req.header("range"), entry.size)
+                if (range == null && req.header("range") != null) {
+                    return@authed HttpResponse(416, linkedMapOf("Content-Range" to "bytes */${entry.size}"))
+                }
+                HttpServer.fileResponse(
+                    file = file,
+                    range = range,
+                    contentType = entry.mime,
+                    etag = etag,
+                    extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"${entry.name}\""),
+                )
+            }
+        }
+
+        router.delete("/api/v1/media/:id") { req, params ->
+            authed(req) {
+                val id = params["id"] ?: ""
+                if (backend.deleteMedia(id)) HttpResponse.empty(204)
+                else HttpResponse.error(404, "not_found", "unknown media id")
+            }
+        }
+
+        router.get("/api/v1/settings") { req, _ ->
+            authed(req) { HttpResponse.json(200, backend.settings().toJson()) }
+        }
+
+        router.put("/api/v1/settings") { req, _ ->
+            authed(req) {
+                val current = backend.settings()
+                val body = JsonParse.flatObject(req.bodyText())
+                val updated = current.copy(
+                    photoQuality = body["photoQuality"]?.toIntOrNull() ?: current.photoQuality,
+                    videoQuality = body["videoQuality"] ?: current.videoQuality,
+                    previewFps = body["previewFps"]?.toIntOrNull() ?: current.previewFps,
+                    previewWidth = body["previewWidth"]?.toIntOrNull() ?: current.previewWidth,
+                    recordAudio = body["recordAudio"]?.toBooleanStrictOrNull() ?: current.recordAudio,
+                ).sanitized()
+                backend.updateSettings(updated)
+                HttpResponse.json(200, updated.toJson())
+            }
+        }
+
+        router.post("/api/v1/hotspot/start") { req, _ ->
+            authed(req) {
+                val state = backend.startHotspot()
+                HttpResponse.json(if (state.enabled) 200 else 500, state.toJson())
+            }
+        }
+
+        router.post("/api/v1/hotspot/stop") { req, _ ->
+            authed(req) {
+                val state = backend.stopHotspot()
+                HttpResponse.json(200, state.toJson())
+            }
+        }
+
+        router.get("/api/v1/hotspot") { req, _ ->
+            authed(req) { HttpResponse.json(200, backend.hotspotState().toJson()) }
+        }
+    }
+
+    private fun preview(request: HttpRequest): HttpResponse {
+        if (!auth.isAuthorized(request)) {
+            return HttpResponse.error(401, "unauthorized", "invalid or missing token")
+        }
+        val settings = backend.settings()
+        val fps = request.paramInt("fps", settings.previewFps).coerceIn(1, 30)
+        val maxMs = request.paramInt("maxMs", 1_800_000).toLong()
+        val boundary = "rcamframe"
+        val response = HttpResponse(200, linkedMapOf(
+            "Content-Type" to "multipart/x-mixed-replace; boundary=$boundary",
+            "Cache-Control" to "no-cache, no-store, must-revalidate",
+            "Pragma" to "no-cache",
+            "Connection" to "close",
+        ))
+        response.streamer = { out -> streamFrames(out, boundary, fps, maxMs) }
+        return response
+    }
+
+    private fun streamFrames(out: OutputStream, boundary: String, fps: Int, maxMs: Long) {
+        val frameGapMs = (1000L / fps).coerceAtLeast(20L)
+        val deadline = System.currentTimeMillis() + maxMs
+        var lastSeq = -1L
+        var lastSent = 0L
+        var failures = 0
+        try {
+            while (System.currentTimeMillis() < deadline && !Thread.currentThread().isInterrupted) {
+                val frame = backend.currentFrame()
+                if (frame == null) {
+                    Thread.sleep(40)
+                    continue
+                }
+                if (frame.seq == lastSeq) {
+                    Thread.sleep(10)
+                    continue
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastSent < frameGapMs) {
+                    Thread.sleep((frameGapMs - (now - lastSent)).coerceAtLeast(1))
+                }
+                val header = "--$boundary\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.data.size}\r\n\r\n"
+                out.write(header.toByteArray(Charsets.US_ASCII))
+                out.write(frame.data)
+                out.write("\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                lastSeq = frame.seq
+                lastSent = System.currentTimeMillis()
+                failures = 0
+            }
+        } catch (e: IOException) {
+            // client closed the stream
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun authed(request: HttpRequest, block: () -> HttpResponse): HttpResponse =
+        if (auth.isAuthorized(request)) block() else HttpResponse.error(401, "unauthorized", "invalid or missing token")
+
+    private fun HotspotState.toJson(): String = Json.obj(
+        "enabled" to enabled,
+        "ssid" to ssid,
+        "password" to password,
+        "ip" to ip,
+        "message" to message,
+    )
+
+    companion object {
+        fun contentTypeFor(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "mp4" -> "video/mp4"
+            "png" -> "image/png"
+            else -> "application/octet-stream"
+        }
+    }
+}

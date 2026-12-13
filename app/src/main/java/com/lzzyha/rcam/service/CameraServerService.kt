@@ -1,0 +1,285 @@
+package com.lzzyha.rcam.service
+
+import android.Manifest
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.lzzyha.rcam.core.ApiRoutes
+import com.lzzyha.rcam.core.HttpServer
+import com.lzzyha.rcam.node.CameraNodeBackend
+import com.lzzyha.rcam.node.HotspotController
+import com.lzzyha.rcam.node.MediaRepository
+import com.lzzyha.rcam.node.NetworkUtils
+import com.lzzyha.rcam.node.NodeState
+import com.lzzyha.rcam.node.NsdAdvertiser
+import com.lzzyha.rcam.node.Prefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Foreground service that owns the camera, the HTTP server, mDNS and the softap.
+ * Keeping all of this in one service means the node keeps running with the screen off.
+ */
+class CameraServerService : LifecycleService() {
+
+    private lateinit var prefs: Prefs
+    private var backend: CameraNodeBackend? = null
+    private var server: HttpServer? = null
+    private var nsd: NsdAdvertiser? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var started = false
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = Prefs(this)
+        Notifications.ensureChannel(this)
+        startForegroundSafely(android.R.drawable.ic_menu_camera, "正在启动…")
+        acquireWakeLock()
+        lifecycleScope.launch { boot() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return Service.START_NOT_STICKY
+            }
+            ACTION_REFRESH_PIN -> {
+                backend?.refreshPin()
+                publishState()
+            }
+            ACTION_HOTSPOT_ON -> lifecycleScope.launch {
+                withContext(Dispatchers.Default) { backend?.startHotspot() }
+                publishState()
+                updateNotification()
+            }
+            ACTION_HOTSPOT_OFF -> lifecycleScope.launch {
+                withContext(Dispatchers.Default) { backend?.stopHotspot() }
+                publishState()
+                updateNotification()
+            }
+            ACTION_RESTART_SERVER -> if (started) {
+                lifecycleScope.launch { restartServer() }
+            }
+        }
+        return Service.START_STICKY
+    }
+
+    override fun onBind(intent: Intent): IBinder? {
+        super.onBind(intent)
+        return null
+    }
+
+    private suspend fun boot() = withContext(Dispatchers.Default) {
+        try {
+            NodeState.starting.value = true
+            NodeState.running.value = false
+            NodeState.error.value = ""
+
+            val media = MediaRepository(File(externalMediaDir()))
+            val hotspot = HotspotController(this@CameraServerService)
+            val node = CameraNodeBackend(this@CameraServerService, prefs, media, hotspot)
+            backend = node
+
+            try {
+                node.attachCamera(this@CameraServerService)
+            } catch (t: Throwable) {
+                Log.e(TAG, "camera start failed", t)
+                NodeState.error.value = "相机启动失败：${t.message}"
+            }
+
+            val api = ApiRoutes(node, node.auth)
+            val httpServer = startServer(node, api)
+            node.setPort(httpServer.boundPort)
+            server = httpServer
+
+            nsd = NsdAdvertiser(this@CameraServerService).also { it.start(node.deviceName, httpServer.boundPort) }
+
+            if (prefs.autoHotspot() && canUseWifiDirect()) {
+                val state = hotspot.start()
+                if (state.enabled) Log.i(TAG, "hotspot ${state.ssid} up at ${state.ip}")
+            }
+
+            started = true
+            NodeState.starting.value = false
+            NodeState.running.value = true
+            NodeState.port.value = httpServer.boundPort
+            publishState()
+            updateNotification()
+        } catch (t: Throwable) {
+            Log.e(TAG, "startup failed", t)
+            NodeState.error.value = t.message ?: t.javaClass.simpleName
+            NodeState.starting.value = false
+            NodeState.running.value = false
+            updateNotification()
+        }
+    }
+
+    private fun startServer(node: CameraNodeBackend, api: ApiRoutes): HttpServer {
+        var lastError: Exception? = null
+        val preferred = prefs.serverPort()
+        for (candidate in preferred until preferred + 6) {
+            val httpServer = if (candidate == preferred) {
+                HttpServer(candidate) { request -> api.handle(request) }
+            } else {
+                val alternate = ApiRoutes(node, node.auth)
+                HttpServer(candidate) { request -> alternate.handle(request) }
+            }
+            httpServer.logger = { message -> Log.d(TAG, message) }
+            try {
+                httpServer.start()
+                return httpServer
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "port $candidate busy: ${e.message}")
+            }
+        }
+        throw IllegalStateException("端口 $preferred 附近没有可用端口", lastError)
+    }
+
+    private suspend fun restartServer() = withContext(Dispatchers.Default) {
+        runCatching { server?.stop() }
+        val node = backend ?: return@withContext
+        try {
+            val api = ApiRoutes(node, node.auth)
+            val httpServer = startServer(node, api)
+            server = httpServer
+            node.setPort(httpServer.boundPort)
+        } catch (e: Exception) {
+            NodeState.error.value = "端口占用：${e.message}"
+        }
+        publishState()
+        updateNotification()
+    }
+
+    private fun publishState() {
+        val node = backend ?: return
+        NodeState.pin.value = node.auth.currentPin()
+        NodeState.port.value = node.port
+        NodeState.ip.value = NetworkUtils.localIpv4() ?: "-"
+        val hot = node.hotspotState()
+        NodeState.hotspotOn.value = hot.enabled
+        NodeState.ssid.value = hot.ssid
+        NodeState.hotspotPassword.value = hot.password
+        NodeState.qr.value = node.pairingQr()
+        if (hot.message.isNotBlank() && !hot.enabled) NodeState.error.value = hot.message
+    }
+
+    private fun updateNotification() {
+        val node = backend ?: return
+        val text = if (NodeState.running.value) {
+            val hot = node.hotspotState()
+            val address = if (hot.enabled) "${hot.ip}:${node.port}" else "${NetworkUtils.localIpv4() ?: "-"}:${node.port}"
+            "地址 $address · 配对码 ${node.auth.currentPin()}" + if (hot.enabled) " · 热点 ${hot.ssid}" else ""
+        } else {
+            "未运行：${NodeState.error.value}"
+        }
+        startForegroundSafely(android.R.drawable.ic_menu_camera, text)
+    }
+
+    private fun startForegroundSafely(icon: Int, text: String) {
+        val notification = Notifications.build(
+            this,
+            getString(com.lzzyha.rcam.R.string.notification_title),
+            text,
+            allowStop = true,
+        )
+        notificationManager().notify(NOTIFICATION_ID, notification)
+        val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            mask
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed: ${e.message}")
+            NodeState.error.value = "前台服务启动失败：${e.message}"
+        }
+    }
+
+    private fun notificationManager() = NotificationManagerCompat.from(this)
+
+    private fun acquireWakeLock() {
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rcam:service").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun canUseWifiDirect(): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+        else ->
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun externalMediaDir(): String {
+        val dir = getExternalFilesDir("media") ?: File(filesDir, "media")
+        dir.mkdirs()
+        return dir.absolutePath
+    }
+
+    override fun onDestroy() {
+        runCatching { server?.stop() }
+        runCatching { nsd?.stop() }
+        runCatching { backend?.cameraState()?.shutdown() }
+        runCatching { backend?.stopHotspot() }
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        started = false
+        NodeState.running.value = false
+        NodeState.recording.value = false
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "RCam-Service"
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_STOP = "com.lzzyha.rcam.action.STOP"
+        const val ACTION_REFRESH_PIN = "com.lzzyha.rcam.action.REFRESH_PIN"
+        const val ACTION_RESTART_SERVER = "com.lzzyha.rcam.action.RESTART_SERVER"
+        const val ACTION_HOTSPOT_ON = "com.lzzyha.rcam.action.HOTSPOT_ON"
+        const val ACTION_HOTSPOT_OFF = "com.lzzyha.rcam.action.HOTSPOT_OFF"
+
+        fun hotspot(context: Context, enable: Boolean) {
+            val action = if (enable) ACTION_HOTSPOT_ON else ACTION_HOTSPOT_OFF
+            runCatching { context.startService(Intent(context, CameraServerService::class.java).setAction(action)) }
+        }
+
+        fun refreshPin(context: Context) {
+            runCatching { context.startService(Intent(context, CameraServerService::class.java).setAction(ACTION_REFRESH_PIN)) }
+        }
+
+        fun start(context: Context) {
+            val intent = Intent(context, CameraServerService::class.java).setAction(ACTION_REFRESH_PIN)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, CameraServerService::class.java).setAction(ACTION_STOP)
+            runCatching { context.startService(intent) }
+        }
+    }
+}

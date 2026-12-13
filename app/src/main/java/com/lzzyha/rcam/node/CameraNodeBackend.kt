@@ -1,0 +1,213 @@
+package com.lzzyha.rcam.node
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.lifecycle.LifecycleOwner
+import com.lzzyha.rcam.BuildConfig
+import com.lzzyha.rcam.core.AuthManager
+import com.lzzyha.rcam.core.DeviceInfo
+import com.lzzyha.rcam.core.Frame
+import com.lzzyha.rcam.core.HotspotState
+import com.lzzyha.rcam.core.MediaEntry
+import com.lzzyha.rcam.core.NodeBackend
+import com.lzzyha.rcam.core.NodeSettings
+import com.lzzyha.rcam.core.StatusInfo
+import java.io.File
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicLong
+
+class CameraNodeBackend(
+    private val context: Context,
+    val prefs: Prefs,
+    val media: MediaRepository,
+    private val hotspot: HotspotController,
+) : NodeBackend {
+
+    val auth = AuthManager(prefs)
+
+    private val frameSeq = AtomicLong(0)
+    private val frameCounter = AtomicLong(0)
+
+    @Volatile
+    private var frame: Frame? = null
+
+    @Volatile
+    private var camera: CameraController? = null
+
+    @Volatile
+    private var recordingFile: File? = null
+
+    @Volatile
+    private var recordingStartedAt = 0L
+
+    @Volatile
+    var port: Int = prefs.serverPort()
+        private set
+
+    private var settingsCache: NodeSettings = prefs.loadSettings()
+
+    val deviceId: String = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        ?: "unknown"
+
+    val deviceName: String = (Build.MODEL ?: "RCam").replace(' ', '_')
+
+    fun attachCamera(owner: LifecycleOwner) {
+        val controller = CameraController(
+            context = context,
+            lifecycleOwner = owner,
+            frameSink = { bytes ->
+                frameSeq.incrementAndGet()
+                frameCounter.incrementAndGet()
+                frame = Frame(bytes, frameSeq.get())
+                NodeState.frameCount.value = frameCounter.get()
+            },
+            errorSink = { message -> NodeState.error.value = message },
+        )
+        controller.settings = settingsCache
+        camera = controller
+        controller.start()
+    }
+
+    fun setPort(newPort: Int) {
+        port = newPort
+    }
+
+    fun cameraState(): CameraController? = camera
+
+    override val appVersion: String = BuildConfig.VERSION_NAME
+
+    override fun deviceInfo(): DeviceInfo {
+        val hot = hotspot.current()
+        return DeviceInfo(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            model = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            androidVersion = Build.VERSION.RELEASE ?: "?",
+            appVersion = appVersion,
+            port = port,
+            ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "0.0.0.0" },
+            wifiMode = if (hot.enabled) "hotspot" else "wifi",
+            ssid = hot.ssid,
+        )
+    }
+
+    override fun status(): StatusInfo {
+        val controller = camera
+        val recording = controller?.isRecording == true
+        return StatusInfo(
+            state = if (recording) "recording" else "idle",
+            recordingMs = if (recording) SystemClock.elapsedRealtime() - recordingStartedAt else 0,
+            batteryPercent = batteryPercent(),
+            storageFreeBytes = storageFreeBytes(),
+            previewFrames = frameCounter.get(),
+            lastError = controller?.lastError ?: NodeState.error.value,
+        )
+    }
+
+    override fun currentFrame(): Frame? = frame
+
+    override fun capturePhoto(): MediaEntry {
+        val controller = camera ?: throw IllegalStateException("camera is not ready")
+        if (controller.isRecording) throw IllegalStateException("cannot take a photo while recording")
+        val file = media.newPhotoFile()
+        controller.capturePhoto(file)
+        media.refresh()
+        return media.entry(file.name) ?: throw IllegalStateException("photo written but not readable")
+    }
+
+    override fun startRecording(): Boolean {
+        val controller = camera ?: throw IllegalStateException("camera is not ready")
+        val file = media.newVideoFile()
+        controller.startRecording(file)
+        recordingFile = file
+        recordingStartedAt = SystemClock.elapsedRealtime()
+        NodeState.recording.value = true
+        return true
+    }
+
+    override fun stopRecording(): MediaEntry? {
+        val controller = camera ?: throw IllegalStateException("camera is not ready")
+        val duration = controller.stopRecording()
+        NodeState.recording.value = false
+        val file = recordingFile ?: return null
+        recordingFile = null
+        media.refresh()
+        val entry = media.entry(file.name) ?: return null
+        return entry.copy(durationMs = if (entry.durationMs > 0) entry.durationMs else duration)
+    }
+
+    override fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> = media.list(offset, limit)
+
+    override fun mediaEntry(id: String): MediaEntry? = media.entry(id)
+
+    override fun mediaFile(id: String): File? = media.file(id)
+
+    override fun mediaThumb(id: String): File? = media.thumb(id)
+
+    override fun deleteMedia(id: String): Boolean = media.delete(id)
+
+    override fun settings(): NodeSettings = settingsCache
+
+    override fun updateSettings(settings: NodeSettings) {
+        settingsCache = settings.sanitized()
+        prefs.saveSettings(settingsCache)
+        camera?.applySettings(settingsCache)
+    }
+
+    override fun pairingQr(): String {
+        val hot = hotspot.current()
+        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "" }
+        val builder = StringBuilder("rcam://pair")
+        builder.append("?h=").append(enc(ip))
+        builder.append("&p=").append(port)
+        builder.append("&d=").append(enc(deviceId))
+        builder.append("&c=").append(auth.currentPin())
+        builder.append("&n=").append(enc(deviceName))
+        if (hot.ssid.isNotBlank()) builder.append("&s=").append(enc(hot.ssid))
+        if (hot.password.isNotBlank()) builder.append("&k=").append(enc(hot.password))
+        builder.append("&v=").append(enc(appVersion))
+        return builder.toString()
+    }
+
+    override fun hotspotState(): HotspotState = hotspot.current()
+
+    override fun startHotspot(): HotspotState = hotspot.start()
+
+    override fun stopHotspot(): HotspotState = hotspot.stop()
+
+    fun refreshPin(): String = auth.newPinNow()
+
+    private fun batteryPercent(): Int {
+        return try {
+            val manager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val direct = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            if (direct in 0..100) return direct
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) (level * 100 / scale) else -1
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    private fun storageFreeBytes(): Long = try {
+        android.os.StatFs(mediaDirPath()).availableBytes
+    } catch (e: Exception) {
+        0L
+    }
+
+    private fun mediaDirPath(): String =
+        context.getExternalFilesDir("media")?.absolutePath ?: context.filesDir.absolutePath
+
+    private fun enc(value: String): String = try {
+        URLEncoder.encode(value, "UTF-8")
+    } catch (e: Exception) {
+        value
+    }
+}

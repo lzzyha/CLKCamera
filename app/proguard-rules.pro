@@ -1,0 +1,2 @@
+-keep class com.lzzyha.rcam.** { *; }
+-dontwarn org.jetbrains.annotations.**

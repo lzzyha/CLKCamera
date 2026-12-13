@@ -1,0 +1,19 @@
+package com.lzzyha.rcam.node
+
+import kotlinx.coroutines.flow.MutableStateFlow
+
+/** Single source of truth shared by the foreground service and the on-screen status page. */
+object NodeState {
+    val running = MutableStateFlow(false)
+    val starting = MutableStateFlow(false)
+    val pin = MutableStateFlow("------")
+    val ip = MutableStateFlow("-")
+    val port = MutableStateFlow(8765)
+    val ssid = MutableStateFlow("")
+    val hotspotPassword = MutableStateFlow("")
+    val hotspotOn = MutableStateFlow(false)
+    val qr = MutableStateFlow("")
+    val error = MutableStateFlow("")
+    val frameCount = MutableStateFlow(0L)
+    val recording = MutableStateFlow(false)
+}

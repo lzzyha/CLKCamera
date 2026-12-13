@@ -1,0 +1,44 @@
+package com.lzzyha.rcam.node
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.lzzyha.rcam.core.KeyValueStore
+import com.lzzyha.rcam.core.NodeSettings
+
+class Prefs(context: Context) : KeyValueStore {
+    private val sp: SharedPreferences = context.applicationContext.getSharedPreferences("rcam_a", Context.MODE_PRIVATE)
+
+    override fun getString(key: String): String? = sp.getString(key, null)
+
+    override fun putString(key: String, value: String?) {
+        sp.edit().apply {
+            if (value == null) remove(key) else putString(key, value)
+        }.apply()
+    }
+
+    fun loadSettings(): NodeSettings = NodeSettings(
+        photoQuality = sp.getInt("settings.photoQuality", 92),
+        videoQuality = sp.getString("settings.videoQuality", "FHD") ?: "FHD",
+        previewFps = sp.getInt("settings.previewFps", 10),
+        previewWidth = sp.getInt("settings.previewWidth", 960),
+        recordAudio = sp.getBoolean("settings.recordAudio", false),
+    ).sanitized()
+
+    fun saveSettings(settings: NodeSettings) {
+        sp.edit()
+            .putInt("settings.photoQuality", settings.photoQuality)
+            .putString("settings.videoQuality", settings.videoQuality)
+            .putInt("settings.previewFps", settings.previewFps)
+            .putInt("settings.previewWidth", settings.previewWidth)
+            .putBoolean("settings.recordAudio", settings.recordAudio)
+            .apply()
+    }
+
+    fun serverPort(): Int = sp.getInt("settings.port", 8765)
+
+    fun autoHotspot(): Boolean = sp.getBoolean("settings.autoHotspot", true)
+
+    fun setAutoHotspot(enabled: Boolean) {
+        sp.edit().putBoolean("settings.autoHotspot", enabled).apply()
+    }
+}
