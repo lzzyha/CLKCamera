@@ -91,6 +91,13 @@ class CameraServerService : LifecycleService() {
 
     fun lensCount(): Int = runCatching { backend?.cameraState()?.lensCount() ?: 0 }.getOrDefault(0)
 
+    fun zoomRange(): Pair<Float, Float>? = runCatching { backend?.cameraState()?.zoomRange() }.getOrNull()
+
+    fun zoomRatio(): Float = runCatching { backend?.cameraState()?.currentZoom() ?: 1f }.getOrDefault(1f)
+
+    fun setZoom(ratio: Float): Boolean =
+        runCatching { backend?.cameraState()?.setZoom(ratio) == true }.getOrDefault(false)
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)

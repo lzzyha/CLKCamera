@@ -73,6 +73,7 @@ class CameraController(
     }
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val orientation = DeviceOrientation(context)
 
     @Volatile
     var settings: NodeSettings = NodeSettings()
@@ -164,7 +165,23 @@ class CameraController(
 
     fun lensCount(): Int = runCatching { provider?.availableCameraInfos?.size ?: 0 }.getOrDefault(0)
 
+    /** Supported zoom range (1f..1f when the device exposes no zoom). */
+    fun zoomRange(): Pair<Float, Float> = runCatching {
+        val state = camera?.cameraInfo?.zoomState?.value ?: return@runCatching 1f to 1f
+        state.minZoomRatio to state.maxZoomRatio
+    }.getOrDefault(1f to 1f)
+
+    fun currentZoom(): Float =
+        runCatching { camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f }.getOrDefault(1f)
+
+    fun setZoom(ratio: Float): Boolean = runCatching {
+        val range = zoomRange()
+        camera?.cameraControl?.setZoomRatio(ratio.coerceIn(range.first, range.second))
+        true
+    }.getOrDefault(false)
+
     fun start() = onCamera {
+        orientation.startTracking()
         openProvider()
         bindIdleInternal(force = true)
     }
@@ -188,9 +205,27 @@ class CameraController(
 
     fun shutdown() {
         runCatching { stop() }
+        orientation.stopTracking()
         cameraExecutor.shutdownNow()
         videoExecutor.shutdownNow()
     }
+
+    /** Accelerometer orientation, mirrored for the front lens. */
+    private fun captureRotation(): Int {
+        val device = orientation.rotation
+        // Lying flat makes the accelerometer useless, so fall back to how the UI is rotated.
+        val chosen = if (orientation.reliable) device else displayRotation().takeIf { it >= 0 } ?: device
+        return DeviceOrientation.surfaceRotation(if (useFrontLens) OrientationMath.mirror(chosen) else chosen)
+    }
+
+    private fun displayRotation(): Int = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            (context as? android.app.Activity)?.display?.rotation ?: -1
+        } else {
+            @Suppress("DEPRECATION")
+            (context.getSystemService(android.view.WindowManager::class.java))?.defaultDisplay?.rotation ?: -1
+        }
+    }.getOrDefault(-1)
 
     fun applySettings(updated: NodeSettings) = onCamera {
         settings = updated
@@ -200,6 +235,10 @@ class CameraController(
     fun capturePhoto(target: File) = onCamera {
         if (isRecording) throw IllegalStateException("cannot take a photo while recording")
         val capture = imageCapture ?: throw IllegalStateException("camera is busy")
+        // Orientation may have changed since the use case was bound (and the display may
+        // be rotation-locked), so read the sensor right before the shot.
+        capture.targetRotation = captureRotation()
+        android.util.Log.i("RCam-Camera", "photo targetRotation=${capture.targetRotation}, sensor=${orientation.sensorDegrees}")
         val options = ImageCapture.OutputFileOptions.Builder(target).build()
         val latch = CountDownLatch(1)
         var failure: String? = null
@@ -234,6 +273,8 @@ class CameraController(
             .setExecutor(videoExecutor)
             .build()
         val video = VideoCapture.withOutput(recorder)
+        video.targetRotation = captureRotation()
+        android.util.Log.i("RCam-Camera", "record targetRotation=${video.targetRotation}, sensor=${orientation.sensorDegrees}")
 
         // Swap ImageAnalysis/ImageCapture for VideoCapture; the preview keeps running.
         onMain {
@@ -362,6 +403,7 @@ class CameraController(
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(settings.photoQuality)
             .build()
+        capture.targetRotation = captureRotation()
         val analysis = imageAnalysis ?: buildAnalysis(width, height)
 
         val bound = runCatching {

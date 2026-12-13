@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
+    private lateinit var zoomRow: LinearLayout
 
     private lateinit var pinView: TextView
     private lateinit var addressView: TextView
@@ -198,17 +199,27 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(62) }
+        ).apply { topMargin = dp(22) }
         layer.addView(recBadge, badgeParams)
 
         // bottom bar: gallery (left) · shutter + record (center) · lens swap (right)
-        val bottom = FrameLayout(this).apply {
-            setPadding(dp(20), dp(16), dp(20), dp(28))
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(24))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(0xE6100820.toInt(), 0x00000000),
             )
         }
+        zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        bottom.addView(zoomRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(10) })
+        val barRow = FrameLayout(this)
         galleryThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
@@ -222,11 +233,32 @@ class MainActivity : ComponentActivity() {
                 }
             }
             clipToOutline = true
+        }
+        // A small stack of sheets behind the latest shot: says "this opens the album"
+        // instead of looking like a single frozen thumbnail.
+        fun sheet(alpha: Int) = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(alpha)
+                setStroke(dp(1), 0x26FFFFFF)
+            }
+        }
+        val thumbStack = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            isClickable = true
             setOnClickListener { openLastMedia() }
             setOnLongClickListener { openGalleryApp(); true }
         }
-        val galleryParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.START or Gravity.CENTER_VERTICAL)
-        bottom.addView(galleryThumb, galleryParams)
+        thumbStack.addView(sheet(0x33241A45), FrameLayout.LayoutParams(dp(52), dp(52)).apply {
+            leftMargin = dp(9); topMargin = dp(7)
+        })
+        thumbStack.addView(sheet(0x55241A45), FrameLayout.LayoutParams(dp(52), dp(52)).apply {
+            leftMargin = dp(5); topMargin = dp(4)
+        })
+        thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(52), dp(52)))
+        val galleryParams = FrameLayout.LayoutParams(dp(66), dp(64), Gravity.START or Gravity.CENTER_VERTICAL)
+        barRow.addView(thumbStack, galleryParams)
 
         val flipGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLIP; tint = Color.WHITE }
         val flipButton = FrameLayout(this).apply {
@@ -237,7 +269,7 @@ class MainActivity : ComponentActivity() {
         }
         flipButton.addView(flipGlyph, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
         val flipParams = FrameLayout.LayoutParams(dp(46), dp(46), Gravity.END or Gravity.CENTER_VERTICAL)
-        bottom.addView(flipButton, flipParams)
+        barRow.addView(flipButton, flipParams)
 
         val cluster = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -274,12 +306,12 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             applyRipple(this)
         }
-        recordButton.addView(recordGlyph, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+        recordButton.addView(recordGlyph, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
         recordLabel = label("录像")
         val recordColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(recordButton, LinearLayout.LayoutParams(dp(66), dp(66)))
+            addView(recordButton, LinearLayout.LayoutParams(dp(88), dp(88)))
             addView(recordLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(9) })
@@ -290,16 +322,54 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { leftMargin = dp(36) })
 
-        bottom.addView(
+        barRow.addView(
             cluster,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
+        bottom.addView(barRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
         layer.addView(
             bottom,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
         )
         return layer
     }
+
+    /** Rebuilds the 0.5x/1x/3x pills from the camera's actual zoom range. */
+    private fun refreshZoomChips() {
+        val service = CameraServerService.current ?: return
+        val range = service.zoomRange() ?: return
+        val (min, max) = range
+        val targets = ArrayList<Float>()
+        if (min < 0.95f) targets.add(0.5f)
+        targets.add(1f)
+        if (max >= 2.9f) targets.add(3f)
+        if (max >= 4.9f) targets.add(5f)
+        zoomRow.removeAllViews()
+        zoomRow.visibility = if (targets.size <= 1) View.GONE else View.VISIBLE
+        if (targets.size <= 1) return
+        val current = service.zoomRatio()
+        for (value in targets) {
+            val selected = kotlin.math.abs(current - value) < 0.15f
+            val chip = text(formatZoom(value), 12f, true, Gravity.CENTER).apply {
+                setTextColor(if (selected) 0xFF141021.toInt() else Color.WHITE)
+                background = ovalBg(if (selected) 0xFFFFFFFF.toInt() else 0x33FFFFFF, 0, 0)
+                setPadding(dp(13), dp(6), dp(13), dp(6))
+                isClickable = true
+                setOnClickListener {
+                    CameraServerService.current?.setZoom(value)
+                    postDelayed({ refreshZoomChips() }, 120)
+                }
+            }
+            zoomRow.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = dp(4); rightMargin = dp(4) })
+        }
+    }
+
+    private fun formatZoom(value: Float): String =
+        if (value == value.toInt().toFloat()) "${value.toInt()}x" else String.format(java.util.Locale.US, "%.1fx", value)
 
     private fun buildInfoLayer(): View {
         val scroll = ScrollView(this)
@@ -462,6 +532,10 @@ class MainActivity : ComponentActivity() {
             else -> "服务未启动"
         }
         pinView.text = NodeState.pin.value
+        // Zoom capsules only make sense once the camera is bound and the range is known.
+        if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
+            previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
+        }
         addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui"
         val port = NodeState.port.value
         val others = NodeState.ips.value.filter { it != NodeState.ip.value }
@@ -809,4 +883,5 @@ class MainActivity : ComponentActivity() {
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 }
+
 
