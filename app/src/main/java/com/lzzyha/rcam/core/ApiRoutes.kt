@@ -35,7 +35,23 @@ class ApiRoutes(
 
     private fun register() {
         router.get("/") {
-            _, _ -> HttpResponse.text(200, "RmtCameraX ${backend.appVersion}\nCamera node is running.\n")
+            _, _ -> HttpResponse.text(
+                200,
+                "RmtCameraX ${backend.appVersion}\nCamera node is running.\nWeb UI: /ui\n",
+            )
+        }
+
+        // Mobile web UI: no app, no signature, no developer account needed.
+        router.get("/ui") { _, _ ->
+            HttpResponse(
+                200,
+                linkedMapOf(
+                    "Content-Type" to "text/html; charset=utf-8",
+                    "Cache-Control" to "no-store",
+                    "X-Content-Type-Options" to "nosniff",
+                ),
+                WebUiPage.html.toByteArray(Charsets.UTF_8),
+            )
         }
 
         router.get("/health") {

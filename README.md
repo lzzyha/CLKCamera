@@ -9,6 +9,8 @@
 - **取景推流**：CameraX `ImageAnalysis` → JPEG → `multipart/x-mixed-replace`（MJPEG），默认 10 fps / 960 宽，可在设置里调。
 - **拍照 / 录像**：CameraX `ImageCapture` / `VideoCapture`（FHD 默认，可切 HD/UHD/SD），文件写入应用私有外置目录，无需存储权限。
 - **相册**：列表、缩略图（照片缩放、视频抽帧）、原始文件下载（支持 Range 断点续传）、删除。
+- **网页控制台**：`http://IP:8765/ui` 是内置的移动端页面，iPhone Safari 打开就能预览、拍照、录像、看相册、下载，不需要装 App，也不需要 Apple 签名。
+- **蓝牙控制**：内置 BLE GATT 外设（Service `7A1C0001-…`），微信小程序可以蓝牙配对、拍照、录像、拉相册元数据；图片和视频通过相机 HTTP 服务加载。协议见 [docs/PROTOCOL.md](docs/PROTOCOL.md) 第 6 节。
 - **配对**：6 位配对码 + 二维码（含热点 SSID/密码），配对后发长期 token，可吊销；配对码错误限速。
 - **网络**：`LocalOnlyHotspot` 自建热点（无需路由器），或与手机同连一个 Wi-Fi；mDNS 广播 `_rcam._tcp` 便于自动发现。
 - **常驻**：前台服务 + `PARTIAL_WAKE_LOCK`，锁屏后继续工作；通知栏显示地址与配对码。
@@ -21,7 +23,7 @@
 export JAVA_HOME=/path/to/jdk17
 export ANDROID_HOME=/path/to/android-sdk   # 需要 platform 34 + build-tools 34.0.0
 ./gradlew :app:assembleDebug
-./gradlew :app:testDebugUnitTest          # 14 个 JVM 单元测试，不需要设备
+./gradlew :app:testDebugUnitTest          # 23 个 JVM 单元测试，不需要设备
 ```
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`，安装：
@@ -45,7 +47,8 @@ Debug 包用 Android 默认调试签名，可直接安装；发布给他人使�
 
 ```
 app/src/main/java/com/lzzyha/rcam/
-├── core/          # 纯 JVM：HTTP 服务器、路由、鉴权、JSON、Range、API 定义
+├── core/          # 纯 JVM：HTTP 服务器、路由、鉴权、JSON、Range、API、内置网页
+├── ble/           # BLE GATT 外设 + 文本协议（小程序控制通道）
 ├── node/          # CameraX 控制、相册仓库、热点、mDNS、状态
 ├── service/       # 前台服务，串起相机 + HTTP + 热点
 └── ui/            # 设备上的状态页（二维码、配对码、按钮）
@@ -58,8 +61,8 @@ docs/PROTOCOL.md   # 与 Y 端共享的协议
 ## 已经验证的部分
 
 - `assembleDebug` 通过（AGP 8.5.2 / Kotlin 1.9.24 / compileSdk 34）。
-- 14 个 JVM 单元测试通过，覆盖：鉴权与配对限速、401、相册列表、Range 206/416、删除、设置校验、拍照/录像状态机、MJPEG 多段帧、CORS。
-- 本机无可用模拟器（镜像下载只有约 100 KB/s），尚未做安装启动与实机联调。
+- 23 个 JVM 单元测试通过，覆盖：鉴权与配对限速、401、相册列表、Range 206/416、删除、设置校验、拍照/录像状态机、MJPEG 多段帧、CORS、`?t=` 查询鉴权、内置网页、蓝牙协议（鉴权、三振出局、拍照、录像、相册分块、错误码）。
+- 本机无可用模拟器（镜像下载只有约 100 KB/s），尚未做安装启动与实机联调；BLE 外设部分必须有真机才能验证。
 
 ## 已知限制
 

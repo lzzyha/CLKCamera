@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var pinView: TextView
     private lateinit var addressView: TextView
     private lateinit var hotspotView: TextView
+    private lateinit var bleView: TextView
     private lateinit var errorView: TextView
     private lateinit var qrView: ImageView
     private lateinit var startButton: Button
@@ -96,6 +97,8 @@ class MainActivity : ComponentActivity() {
         root.addView(addressView)
         hotspotView = text("热点未开启", 13f, false, Gravity.CENTER)
         root.addView(hotspotView)
+        bleView = text("蓝牙控制：未开启", 13f, false, Gravity.CENTER)
+        root.addView(bleView)
         root.addView(space(16))
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -156,6 +159,8 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.hotspotOn.collect { render() } }
                 launch { NodeState.qr.collect { render() } }
                 launch { NodeState.error.collect { render() } }
+                launch { NodeState.bleOn.collect { render() } }
+                launch { NodeState.bleError.collect { render() } }
             }
         }
     }
@@ -170,11 +175,16 @@ class MainActivity : ComponentActivity() {
         }
         statusView.setTextColor(if (running) 0xFF1B7B3A.toInt() else 0xFF6B6B6B.toInt())
         pinView.text = NodeState.pin.value
-        addressView.text = "地址 http://${NodeState.ip.value}:${NodeState.port.value}"
+        addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui"
         hotspotView.text = if (NodeState.hotspotOn.value) {
             "热点 ${NodeState.ssid.value} · 密码 ${NodeState.hotspotPassword.value}"
         } else {
             "热点未开启（可与手机连同一 Wi-Fi）"
+        }
+        bleView.text = if (NodeState.bleOn.value) {
+            "蓝牙控制：已开启（小程序可搜索到本机）"
+        } else {
+            "蓝牙控制：未开启 " + NodeState.bleError.value
         }
         errorView.text = NodeState.error.value
         errorView.visibility = if (NodeState.error.value.isBlank()) View.GONE else View.VISIBLE
@@ -197,6 +207,10 @@ class MainActivity : ComponentActivity() {
             wanted.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
             wanted.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
+            wanted.add(Manifest.permission.BLUETOOTH_ADVERTISE)
         }
         val missing = wanted.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) startNode() else permissionLauncher.launch(missing.toTypedArray())

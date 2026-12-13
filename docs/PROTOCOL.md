@@ -181,3 +181,57 @@ PUT 传部分字段即可，服务端做范围校验（quality 50–100，fps 1�
 - 所有字段只增不改；客户端忽略未知字段。
 - 版本号在 `info.appVersion`，二维码里也有 `v`。
 - 1.x 内保持端口与路径不变。
+## 6. 蓝牙控制通道（BLE GATT）
+
+给微信小程序等无法访问自定义域名的客户端使用。BLE 只传指令和元数据（约 1 KB/s），照片、视频、实时预览仍走上面的 HTTP 接口。
+
+### 6.1 服务与特征
+
+| 用途 | UUID |
+| --- | --- |
+| Service | `7A1C0001-5B6E-4D2A-9F10-2C8A1B3D4E5F` |
+| Command（写） | `7A1C0002-5B6E-4D2A-9F10-2C8A1B3D4E5F` |
+| Event（Notify/Read） | `7A1C0003-5B6E-4D2A-9F10-2C8A1B3D4E5F` |
+
+广播包含 Service UUID，扫描响应里带设备名。小程序用 `wx.startBluetoothDevicesDiscovery({services:[...]})` 过滤。
+
+### 6.2 报文
+
+命令和事件都是 **UTF-8 文本 + `\n` 结尾**，一行一条；事件超过 120 字节时按序拆成多个 notification，客户端按 `\n` 拼接。
+
+命令（写 Command 特征）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `HELLO` | 拿到设备名、IP、端口（不需要鉴权） |
+| `AUTH <6位配对码>` | 鉴权，成功后同一连接内不再需要口令 |
+| `PING` | 心跳 |
+| `STATUS` | 查询状态 |
+| `PHOTO` | 拍照 |
+| `REC START` / `REC STOP` | 开始 / 停止录像 |
+| `MEDIA <offset> <limit>` | 拉相册列表，limit 上限 20 |
+| `DEL <id>` | 删除一个文件 |
+
+事件（Notify Event 特征）：
+
+```text
+HELLO {"n":"OPPO_Find_N2_Flip","id":"123456","v":"1.0.0","ip":"192.168.43.1","p":8765,"m":"pin"}
+AUTH OK <token>
+AUTH BAD <剩余次数>        // 连续 3 次错误后断开
+AUTH WAIT                  // 触发限速，断开
+ST {"state":"idle","ms":0,"bat":76,"free":8589934592,"err":""}
+OK PHOTO {"i":"IMG_20261213_170726_123.jpg","t":"p","s":1843200,"c":1765616846000,"d":0,"w":4000,"h":3000}
+OK RECSTART
+OK RECSTOP {"i":"VID_...mp4","t":"v","s":52428800,"c":...,"d":6200,"w":1920,"h":1080}
+OK MEDIA <总数>
+MI {…}                     // 每个文件一行，字段与 OK PHOTO 一致
+OK DEL <id>
+ERR AUTH | BUSY | CAMERA | NOREC | NOTFOUND | PIN | CMD | INTERNAL
+```
+
+`AUTH OK` 返回的 token 就是 HTTP 的 Bearer token，可以直接拼在图片地址上：`http://<ip>:<port>/api/v1/media/<id>/thumb?t=<token>`。`?t=` 是专门给 `<image>`、`<video>` 这类不能自定义请求头的标签用的。
+
+### 6.3 设计取舍
+
+- 不通过蓝牙传图片：MTU 23~185 字节、有效速率约 1 KB/s，一张 2 MB 照片要半小时。缩略图也只适合 1 KB 级别的"拍到没有"提示，实用价值低于直接走 Wi-Fi。
+- 录像状态由相机端自行维护，小程序断连、切后台都不影响录制，重连后 `STATUS` 就能拿到已录时长。

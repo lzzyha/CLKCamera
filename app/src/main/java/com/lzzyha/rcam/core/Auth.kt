@@ -53,7 +53,9 @@ class AuthManager(
     }
 
     fun isAuthorized(request: HttpRequest): Boolean {
-        val candidate = request.bearerToken ?: return false
+        // `?t=` exists so plain <img>/<video> tags in the web UI and in the WeChat
+        // mini program can load media without being able to set headers.
+        val candidate = request.bearerToken ?: request.param("t")?.takeIf { it.isNotBlank() } ?: return false
         return constantTimeEquals(candidate, currentToken())
     }
 

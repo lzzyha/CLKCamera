@@ -15,6 +15,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import com.lzzyha.rcam.ble.BleControlServer
+import com.lzzyha.rcam.ble.BleProtocol
 import com.lzzyha.rcam.core.ApiRoutes
 import com.lzzyha.rcam.core.HttpServer
 import com.lzzyha.rcam.node.CameraNodeBackend
@@ -39,6 +41,7 @@ class CameraServerService : LifecycleService() {
     private var backend: CameraNodeBackend? = null
     private var server: HttpServer? = null
     private var nsd: NsdAdvertiser? = null
+    private var ble: BleControlServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var started = false
 
@@ -108,6 +111,13 @@ class CameraServerService : LifecycleService() {
             server = httpServer
 
             nsd = NsdAdvertiser(this@CameraServerService).also { it.start(node.deviceName, httpServer.boundPort) }
+
+            val bleServer = BleControlServer(this@CameraServerService, BleProtocol(node, node.auth))
+            ble = bleServer
+            val bleOk = runCatching { bleServer.start() }.getOrDefault(false)
+            NodeState.bleOn.value = bleOk
+            NodeState.bleError.value = if (bleOk) "" else bleServer.lastError
+            if (!bleOk) Log.w(TAG, "BLE control unavailable: ${bleServer.lastError}")
 
             if (prefs.autoHotspot() && canUseWifiDirect()) {
                 val state = hotspot.start()
@@ -242,6 +252,8 @@ class CameraServerService : LifecycleService() {
     override fun onDestroy() {
         runCatching { server?.stop() }
         runCatching { nsd?.stop() }
+        runCatching { ble?.stop() }
+        NodeState.bleOn.value = false
         runCatching { backend?.cameraState()?.shutdown() }
         runCatching { backend?.stopHotspot() }
         runCatching {

@@ -1,0 +1,337 @@
+package com.lzzyha.rcam.core
+
+/**
+ * A self contained mobile web UI for the camera node.
+ *
+ * It is served from the node itself, so an iPhone can simply open
+ * `http://<camera-ip>:8765/ui` in Safari and use the camera without installing
+ * anything and without any developer account. Everything is inline: no external
+ * assets, no CDN, works on a hotspot with no internet.
+ */
+object WebUiPage {
+
+    private const val HEAD = """
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#12081f">
+<title>CLK遥控相机 · 相机端</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#12081f;color:#f2f0f5;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+header{display:flex;align-items:center;justify-content:space-between;padding:14px 4px 10px}
+.title{font-size:18px;font-weight:700;letter-spacing:.5px}
+.pill{font-size:12px;padding:4px 10px;border-radius:999px;background:#3a2a52;color:#c9b8e6}
+.pill.on{background:#1d4d3a;color:#7ff0b2}
+.pill.off{background:#4a1f30;color:#ff9bb5}
+.card{background:#1b1030;border:1px solid #2c1c49;border-radius:16px;padding:16px;margin-bottom:14px}
+.hint{font-size:12px;color:#a496bd;margin-bottom:10px}
+input,select,button,a.link{font:inherit}
+input#pin{width:100%;padding:14px;border-radius:12px;border:1px solid #3a2a52;background:#120b22;color:#fff;font-size:22px;letter-spacing:8px;text-align:center}
+button{border:0;border-radius:12px;padding:13px 16px;background:#2c1c49;color:#f2f0f5;font-weight:600}
+button:active{opacity:.75}
+button.primary{background:linear-gradient(135deg,#7a2bd6,#c0269a)}
+button.ghost{background:#241540;color:#c9b8e6;font-weight:500}
+button.danger{background:#5a1b2c;color:#ffb3c4}
+button.big{font-size:17px;padding:18px 16px}
+button[disabled]{opacity:.45}
+.row{display:flex;gap:10px;margin:10px 0}
+.row>*{flex:1}
+.row.small{align-items:center;font-size:13px;color:#a496bd}
+.hidden{display:none!important}
+.err{color:#ff8fa8;font-size:13px;min-height:18px;margin-top:8px}
+.live{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:3/4;display:flex;align-items:center;justify-content:center}
+.live img{width:100%;height:100%;object-fit:contain}
+.rec{position:absolute;top:10px;left:10px;background:rgba(200,20,60,.85);padding:5px 10px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:1px}
+.stat{font-size:12px;color:#a496bd;margin:6px 2px 12px}
+.galleryHead{display:flex;justify-content:space-between;align-items:baseline;margin:16px 2px 8px;font-weight:600}
+.muted{font-weight:400;color:#8d7fa8;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.cell{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:#241540}
+.cell img{width:100%;height:100%;object-fit:cover;display:block}
+.cell .badge{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.6);font-size:11px;padding:2px 6px;border-radius:6px}
+.viewer{position:fixed;inset:0;background:#0b0616;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom);z-index:50}
+.viewerBar{display:flex;justify-content:space-between;align-items:center;padding:12px 2px;font-size:13px;color:#c9b8e6}
+.vbody{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.vbody img,.vbody video{max-width:100%;max-height:100%;border-radius:12px}
+a.link{display:flex;align-items:center;justify-content:center;text-decoration:none;border-radius:12px;padding:13px 16px;font-weight:600;background:linear-gradient(135deg,#7a2bd6,#c0269a);color:#fff}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(40,24,66,.96);border:1px solid #4a3670;padding:10px 18px;border-radius:999px;font-size:13px;z-index:99}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">CLK遥控相机</div>
+  <div id="pill" class="pill off">未连接</div>
+</header>
+
+<section id="login" class="card">
+  <div class="hint">输入相机端屏幕上显示的 6 位配对码。手机需先连上相机热点，或在同一 Wi-Fi。</div>
+  <input id="pin" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off">
+  <div class="row"><button id="doLogin" class="primary">连接相机</button></div>
+  <div id="loginErr" class="err"></div>
+</section>
+
+<section id="main" class="hidden">
+  <div class="live">
+    <img id="live" alt="实时预览">
+    <div id="recBadge" class="rec hidden">REC 00:00</div>
+  </div>
+  <div class="row">
+    <button id="shoot" class="primary big">拍照</button>
+    <button id="recBtn" class="big">开始录像</button>
+  </div>
+  <div id="stat" class="stat">—</div>
+  <div class="row small">
+    <label>帧率 <select id="fps"><option>5</option><option selected>10</option><option>15</option><option>20</option></select></label>
+    <button id="refresh" class="ghost">刷新</button>
+    <button id="logout" class="ghost">退出</button>
+  </div>
+  <div class="galleryHead"><span>相册</span><span id="count" class="muted"></span></div>
+  <div id="grid" class="grid"></div>
+  <div class="row"><button id="more" class="ghost hidden">加载更多</button></div>
+</section>
+
+<div id="viewer" class="viewer hidden">
+  <div class="viewerBar"><span id="vname">预览</span><button id="vclose" class="ghost">关闭</button></div>
+  <div id="vbody" class="vbody"></div>
+  <div class="row"><a id="vdl" class="link" download>下载到本机</a><button id="vdel" class="danger">删除</button></div>
+  <div class="hint">iOS 上图片和视频也可以长按直接存到相册</div>
+</div>
+<div id="toast" class="toast hidden"></div>
+"""
+
+    private const val SCRIPT = """
+<script>
+var base = location.origin;
+var token = localStorage.getItem('rcam.token') || '';
+var items = [];
+var offset = 0;
+var total = 0;
+var recStartAt = 0;
+var statusTimer = null;
+var recTimer = null;
+var currentId = '';
+
+function el(id){ return document.getElementById(id); }
+function toast(msg){
+  var n = el('toast');
+  n.textContent = msg;
+  n.classList.remove('hidden');
+  clearTimeout(n.t);
+  n.t = setTimeout(function(){ n.classList.add('hidden'); }, 1800);
+}
+function authHeaders(extra){
+  var h = extra || {};
+  if (token) h['X-RCam-Token'] = token;
+  return h;
+}
+function api(path, opt){
+  opt = opt || {};
+  opt.headers = authHeaders(opt.headers || {});
+  return fetch(base + path, opt).then(function(r){
+    if (r.status === 401) { logout(); throw new Error('unauthorized'); }
+    return r;
+  });
+}
+function mediaUrl(path, withToken){
+  var sep = path.indexOf('?') >= 0 ? '&' : '?';
+  return base + path + (withToken ? sep + 't=' + encodeURIComponent(token) : '');
+}
+
+function showMain(){
+  el('login').classList.add('hidden');
+  el('main').classList.remove('hidden');
+  el('pill').textContent = '已连接';
+  el('pill').className = 'pill on';
+  startPreview();
+  pollStatus();
+  statusTimer = setInterval(pollStatus, 2000);
+  loadMedia(true);
+}
+function logout(){
+  token = '';
+  localStorage.removeItem('rcam.token');
+  clearInterval(statusTimer);
+  clearInterval(recTimer);
+  el('live').removeAttribute('src');
+  el('main').classList.add('hidden');
+  el('login').classList.remove('hidden');
+  el('pill').textContent = '未连接';
+  el('pill').className = 'pill off';
+  el('grid').innerHTML = '';
+  el('recBadge').classList.add('hidden');
+}
+function startPreview(){
+  el('live').src = mediaUrl('/api/v1/preview.mjpg?fps=' + el('fps').value);
+}
+function login(){
+  var pin = el('pin').value.trim();
+  if (!/^[0-9]{6}$/.test(pin)) { el('loginErr').textContent = '请输入 6 位数字配对码'; return; }
+  el('doLogin').disabled = true;
+  fetch(base + '/api/v1/pair', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pin: pin})
+  }).then(function(r){
+    return r.json().then(function(j){ return {ok: r.ok, j: j}; });
+  }).then(function(x){
+    el('doLogin').disabled = false;
+    if (!x.ok) {
+      var code = x.j && x.j.error ? x.j.error.code : '';
+      el('loginErr').textContent = code === 'rate_limited' ? '尝试次数过多，等一分钟再试' : '配对码不正确';
+      return;
+    }
+    token = x.j.token;
+    localStorage.setItem('rcam.token', token);
+    el('pin').value = '';
+    el('loginErr').textContent = '';
+    showMain();
+  }).catch(function(){
+    el('doLogin').disabled = false;
+    el('loginErr').textContent = '连不上相机，先确认手机已连上相机热点';
+  });
+}
+function pollStatus(){
+  api('/api/v1/status').then(function(r){ return r.json(); }).then(function(s){
+    var rec = s.state === 'recording';
+    el('recBtn').textContent = rec ? '停止录像' : '开始录像';
+    el('recBtn').className = rec ? 'primary big' : 'big';
+    el('recBadge').classList.toggle('hidden', !rec);
+    if (rec) {
+      recStartAt = Date.now() - (s.recordingMs || 0);
+      tickRec();
+    } else {
+      clearInterval(recTimer);
+      recTimer = null;
+    }
+    var parts = [];
+    if (s.battery >= 0) parts.push('电量 ' + s.battery + '%');
+    if (s.storageFreeBytes) parts.push('剩余 ' + (s.storageFreeBytes / 1073741824).toFixed(1) + ' GB');
+    parts.push(rec ? '正在录像' : '待机');
+    if (s.lastError) parts.push(s.lastError);
+    el('stat').textContent = parts.join(' · ');
+  }).catch(function(){});
+}
+function tickRec(){
+  if (recTimer) return;
+  recTimer = setInterval(function(){
+    var sec = Math.max(0, Math.floor((Date.now() - recStartAt) / 1000));
+    var mm = ('0' + Math.floor(sec / 60)).slice(-2);
+    var ss = ('0' + (sec % 60)).slice(-2);
+    el('recBadge').textContent = 'REC ' + mm + ':' + ss;
+  }, 500);
+}
+function shoot(){
+  el('shoot').disabled = true;
+  api('/api/v1/photo', {method: 'POST'}).then(function(r){
+    if (!r.ok) throw new Error('busy');
+    return r.json();
+  }).then(function(j){
+    toast('已拍照');
+    loadMedia(true);
+  }).catch(function(){
+    toast('拍照失败（录像中不能拍照）');
+  }).then(function(){ el('shoot').disabled = false; });
+}
+function toggleRecord(){
+  var recording = el('recBtn').textContent === '停止录像';
+  var path = recording ? '/api/v1/record/stop' : '/api/v1/record/start';
+  api(path, {method: 'POST'}).then(function(r){
+    if (!r.ok) throw new Error('fail');
+    toast(recording ? '已保存录像' : '开始录像');
+    pollStatus();
+    if (recording) loadMedia(true);
+  }).catch(function(){ toast('操作失败，稍后再试'); });
+}
+function loadMedia(reset){
+  if (reset) { offset = 0; items = []; el('grid').innerHTML = ''; }
+  api('/api/v1/media?offset=' + offset + '&limit=30').then(function(r){ return r.json(); }).then(function(j){
+    total = j.total || 0;
+    (j.items || []).forEach(function(it){
+      items.push(it);
+      el('grid').appendChild(cell(it));
+    });
+    offset = items.length;
+    el('count').textContent = '共 ' + total + ' 项';
+    el('more').classList.toggle('hidden', offset >= total);
+  }).catch(function(){});
+}
+function cell(it){
+  var d = document.createElement('div');
+  d.className = 'cell';
+  var img = document.createElement('img');
+  img.loading = 'lazy';
+  img.src = mediaUrl(it.thumbUrl);
+  d.appendChild(img);
+  if (it.type === 'video') {
+    var b = document.createElement('div');
+    b.className = 'badge';
+    b.textContent = it.durationMs ? (it.durationMs / 1000).toFixed(0) + 's' : '视频';
+    d.appendChild(b);
+  }
+  d.onclick = function(){ openViewer(it); };
+  return d;
+}
+function openViewer(it){
+  currentId = it.id;
+  el('vname').textContent = it.name;
+  var body = el('vbody');
+  body.innerHTML = '';
+  if (it.type === 'video') {
+    var v = document.createElement('video');
+    v.src = mediaUrl(it.fileUrl);
+    v.controls = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    body.appendChild(v);
+  } else {
+    var i = document.createElement('img');
+    i.src = mediaUrl(it.fileUrl);
+    body.appendChild(i);
+  }
+  var dl = el('vdl');
+  dl.href = mediaUrl(it.fileUrl);
+  dl.setAttribute('download', it.name);
+  el('viewer').classList.remove('hidden');
+}
+function closeViewer(){
+  el('vbody').innerHTML = '';
+  el('viewer').classList.add('hidden');
+}
+function deleteCurrent(){
+  if (!currentId) return;
+  if (!confirm('删除 ' + currentId + ' ？')) return;
+  api('/api/v1/media/' + encodeURIComponent(currentId), {method: 'DELETE'}).then(function(r){
+    if (!r.ok) throw new Error('fail');
+    toast('已删除');
+    closeViewer();
+    loadMedia(true);
+  }).catch(function(){ toast('删除失败'); });
+}
+
+el('doLogin').onclick = login;
+el('pin').addEventListener('keydown', function(e){ if (e.key === 'Enter') login(); });
+el('shoot').onclick = shoot;
+el('recBtn').onclick = toggleRecord;
+el('refresh').onclick = function(){ loadMedia(true); };
+el('more').onclick = function(){ loadMedia(false); };
+el('logout').onclick = logout;
+el('vclose').onclick = closeViewer;
+el('vdel').onclick = deleteCurrent;
+el('fps').onchange = function(){
+  startPreview();
+  api('/api/v1/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({previewFps: parseInt(el('fps').value, 10)})});
+};
+
+if (token) { showMain(); } else { el('pin').focus(); }
+</script>
+</body>
+</html>
+"""
+
+    val html: String = HEAD + SCRIPT
+}

@@ -318,4 +318,22 @@ class ApiRoutesTest {
         assertEquals(204, reply.status)
         assertEquals("*", reply.headers["access-control-allow-origin"])
     }
+
+    @Test
+    fun webUiIsPublicAndSelfContained() {
+        val reply = call("GET", "/ui")
+        assertEquals(200, reply.status)
+        assertTrue(reply.headers["content-type"]!!.startsWith("text/html"))
+        assertTrue(reply.text.contains("/api/v1/preview.mjpg"))
+        assertTrue(reply.text.contains("CLK遥控相机"))
+        assertTrue(!reply.text.contains("http://cdn"))
+    }
+
+    @Test
+    fun queryTokenWorksForHeaderslessClients() {
+        val token = pair()
+        assertEquals(200, call("GET", "/api/v1/media?t=$token").status)
+        assertEquals(200, call("GET", "/api/v1/media/IMG_0001.jpg/thumb?t=$token").status)
+        assertEquals(401, call("GET", "/api/v1/media?t=deadbeef").status)
+    }
 }

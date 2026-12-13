@@ -16,4 +16,6 @@ object NodeState {
     val error = MutableStateFlow("")
     val frameCount = MutableStateFlow(0L)
     val recording = MutableStateFlow(false)
+    val bleOn = MutableStateFlow(false)
+    val bleError = MutableStateFlow("")
 }
