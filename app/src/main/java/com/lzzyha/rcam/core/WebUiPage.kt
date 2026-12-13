@@ -44,8 +44,8 @@ button[disabled]{opacity:.45}
 .row.small{align-items:center;font-size:13px;color:#a496bd}
 .hidden{display:none!important}
 .err{color:#ff8fa8;font-size:13px;min-height:18px;margin-top:8px}
-.live{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:3/4;display:flex;align-items:center;justify-content:center}
-.live img{width:100%;height:100%;object-fit:contain}
+.live{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center}
+.live img{width:100%;height:100%;object-fit:cover}
 .rec{position:absolute;top:10px;left:10px;background:rgba(200,20,60,.85);padding:5px 10px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:1px}
 .stat{font-size:12px;color:#a496bd;margin:6px 2px 12px}
 .galleryHead{display:flex;justify-content:space-between;align-items:baseline;margin:16px 2px 8px;font-weight:600}
@@ -157,6 +157,7 @@ function logout(){
   localStorage.removeItem('rcam.token');
   clearInterval(statusTimer);
   clearInterval(recTimer);
+  stopPreview();
   el('live').removeAttribute('src');
   el('main').classList.add('hidden');
   el('login').classList.remove('hidden');
@@ -165,8 +166,34 @@ function logout(){
   el('grid').innerHTML = '';
   el('recBadge').classList.add('hidden');
 }
+var previewTimer = null;
+function previewInterval(){
+  var fps = parseInt(el('fps').value, 10) || 10;
+  return Math.max(120, Math.round(1000 / fps));
+}
+function stopPreview(){
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
+}
 function startPreview(){
-  el('live').src = mediaUrl('/api/v1/preview.mjpg?fps=' + el('fps').value);
+  stopPreview();
+  schedulePreview(0);
+}
+function schedulePreview(delay){
+  stopPreview();
+  previewTimer = setTimeout(loadPreview, delay);
+}
+/* iOS Safari cannot render multipart/x-mixed-replace in <img>, so poll single JPEGs. */
+function loadPreview(){
+  if (!token) return;
+  if (el('main').classList.contains('hidden')) return;
+  var url = mediaUrl('/api/v1/preview.jpg?ts=' + Date.now(), true);
+  var probe = new Image();
+  probe.onload = function(){
+    el('live').src = url;
+    schedulePreview(previewInterval());
+  };
+  probe.onerror = function(){ schedulePreview(1500); };
+  probe.src = url;
 }
 function login(){
   var pin = el('pin').value.trim();
@@ -258,14 +285,24 @@ function loadMedia(reset){
     offset = items.length;
     el('count').textContent = '共 ' + total + ' 项';
     el('more').classList.toggle('hidden', offset >= total);
-  }).catch(function(){});
+  }).catch(function(e){
+    el('grid').innerHTML = '<div class="hint">相册加载失败：' + (e && e.message ? e.message : '请重新配对') + '</div>';
+  });
 }
 function cell(it){
   var d = document.createElement('div');
   d.className = 'cell';
   var img = document.createElement('img');
   img.loading = 'lazy';
-  img.src = mediaUrl(it.thumbUrl);
+  img.src = mediaUrl(it.thumbUrl, true);
+  img.onerror = function(){
+    img.style.display = 'none';
+    d.textContent = it.type === 'video' ? '▶' : '🖼';
+    d.style.display = 'flex';
+    d.style.alignItems = 'center';
+    d.style.justifyContent = 'center';
+    d.style.fontSize = '26px';
+  };
   d.appendChild(img);
   if (it.type === 'video') {
     var b = document.createElement('div');
@@ -283,18 +320,18 @@ function openViewer(it){
   body.innerHTML = '';
   if (it.type === 'video') {
     var v = document.createElement('video');
-    v.src = mediaUrl(it.fileUrl);
+    v.src = mediaUrl(it.fileUrl, true);
     v.controls = true;
     v.autoplay = true;
     v.playsInline = true;
     body.appendChild(v);
   } else {
     var i = document.createElement('img');
-    i.src = mediaUrl(it.fileUrl);
+    i.src = mediaUrl(it.fileUrl, true);
     body.appendChild(i);
   }
   var dl = el('vdl');
-  dl.href = mediaUrl(it.fileUrl);
+  dl.href = mediaUrl(it.fileUrl, true);
   dl.setAttribute('download', it.name);
   el('viewer').classList.remove('hidden');
 }

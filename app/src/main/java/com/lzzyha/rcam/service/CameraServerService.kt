@@ -27,6 +27,7 @@ import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.NsdAdvertiser
 import com.lzzyha.rcam.node.Prefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -130,6 +131,12 @@ class CameraServerService : LifecycleService() {
             NodeState.port.value = httpServer.boundPort
             publishState()
             updateNotification()
+            // The softap interface may receive its address a moment later.
+            lifecycleScope.launch {
+                delay(2500)
+                publishState()
+                updateNotification()
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "startup failed", t)
             NodeState.error.value = t.message ?: t.javaClass.simpleName
@@ -181,8 +188,10 @@ class CameraServerService : LifecycleService() {
         NodeState.pin.value = node.auth.currentPin()
         NodeState.port.value = node.port
         NodeState.ip.value = NetworkUtils.localIpv4() ?: "-"
+        NodeState.ips.value = NetworkUtils.allIpv4(this)
         val hot = node.hotspotState()
         NodeState.hotspotOn.value = hot.enabled
+        NodeState.hotspotIp.value = hot.ip
         NodeState.ssid.value = hot.ssid
         NodeState.hotspotPassword.value = hot.password
         NodeState.qr.value = node.pairingQr()

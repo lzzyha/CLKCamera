@@ -12,6 +12,8 @@ object NodeState {
     val ssid = MutableStateFlow("")
     val hotspotPassword = MutableStateFlow("")
     val hotspotOn = MutableStateFlow(false)
+    val hotspotIp = MutableStateFlow("")
+    val ips = MutableStateFlow<List<String>>(emptyList())
     val qr = MutableStateFlow("")
     val error = MutableStateFlow("")
     val frameCount = MutableStateFlow(0L)

@@ -60,6 +60,14 @@ class MainActivity : ComponentActivity() {
         observeState()
     }
 
+    /** The camera node is meant to be headless, so it boots itself whenever the page appears. */
+    override fun onStart() {
+        super.onStart()
+        if (!NodeState.running.value && !NodeState.starting.value) {
+            if (hasPermission(Manifest.permission.CAMERA)) CameraServerService.start(this) else ensurePermissionsAndStart()
+        }
+    }
+
     private fun buildLayout(): View {
         val scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
@@ -157,6 +165,8 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.ssid.collect { render() } }
                 launch { NodeState.hotspotPassword.collect { render() } }
                 launch { NodeState.hotspotOn.collect { render() } }
+                launch { NodeState.hotspotIp.collect { render() } }
+                launch { NodeState.ips.collect { render() } }
                 launch { NodeState.qr.collect { render() } }
                 launch { NodeState.error.collect { render() } }
                 launch { NodeState.bleOn.collect { render() } }
@@ -176,8 +186,15 @@ class MainActivity : ComponentActivity() {
         statusView.setTextColor(if (running) 0xFF1B7B3A.toInt() else 0xFF6B6B6B.toInt())
         pinView.text = NodeState.pin.value
         addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui"
+        val port = NodeState.port.value
+        val primary = NodeState.ip.value
+        addressView.text = "网页控制 http://$primary:$port/ui"
+        val others = NodeState.ips.value.filter { it != primary }
         hotspotView.text = if (NodeState.hotspotOn.value) {
-            "热点 ${NodeState.ssid.value} · 密码 ${NodeState.hotspotPassword.value}"
+            val lines = ArrayList<String>()
+            lines.add("热点 ${NodeState.ssid.value} · 密码 ${NodeState.hotspotPassword.value}")
+            others.forEach { lines.add("热点内打开 http://$it:$port/ui") }
+            lines.joinToString("\n")
         } else {
             "热点未开启（可与手机连同一 Wi-Fi）"
         }

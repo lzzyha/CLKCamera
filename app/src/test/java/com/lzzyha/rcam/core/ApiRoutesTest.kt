@@ -324,7 +324,7 @@ class ApiRoutesTest {
         val reply = call("GET", "/ui")
         assertEquals(200, reply.status)
         assertTrue(reply.headers["content-type"]!!.startsWith("text/html"))
-        assertTrue(reply.text.contains("/api/v1/preview.mjpg"))
+        assertTrue(reply.text.contains("/api/v1/preview.jpg"))
         assertTrue(reply.text.contains("CLK遥控相机"))
         assertTrue(!reply.text.contains("http://cdn"))
     }

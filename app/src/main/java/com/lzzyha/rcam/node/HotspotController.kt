@@ -43,10 +43,15 @@ class HotspotController(context: Context) {
                     val config = res.wifiConfiguration
                     val ssid = config?.SSID?.trim('"').orEmpty()
                     val password = config?.preSharedKey.orEmpty()
-                    val ip = NetworkUtils.localIpv4() ?: "192.168.43.1"
-                    state = HotspotState(true, ssid, password, ip, "热点已开启，请让手机连接该 Wi-Fi")
+                    state = HotspotState(true, ssid, password, "", "热点已开启，请让手机连接该 Wi-Fi")
                     result.set(state)
                     latch.countDown()
+                    Thread({
+                        val ip = waitForHotspotIp()
+                        if (ip.isNotBlank() && reservation != null) {
+                            state = state.copy(ip = ip)
+                        }
+                    }, "rcam-hotspot-ip").start()
                 }
 
                 override fun onStopped() {
@@ -79,5 +84,18 @@ class HotspotController(context: Context) {
         reservation = null
         state = HotspotState(false, message = "热点已关闭")
         return state
+    }
+
+    /**
+     * The AP interface gets its address a moment after the callback fires. This runs on a
+     * worker thread, so blocking here does not stall the main thread.
+     */
+    private fun waitForHotspotIp(): String {
+        repeat(30) {
+            val ip = NetworkUtils.hotspotIpv4(appContext)
+            if (!ip.isNullOrBlank()) return ip
+            Thread.sleep(300)
+        }
+        return ""
     }
 }
