@@ -905,6 +905,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             wanted.add(Manifest.permission.BLUETOOTH_CONNECT)
             wanted.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            wanted.add(Manifest.permission.BLUETOOTH_SCAN)
         }
         val missing = wanted.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) startNode() else permissionLauncher.launch(missing.toTypedArray())
