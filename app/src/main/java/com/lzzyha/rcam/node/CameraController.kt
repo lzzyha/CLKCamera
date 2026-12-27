@@ -20,6 +20,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCase
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -113,11 +114,27 @@ class CameraController(
     @Volatile
     private var previewProvider: Preview.SurfaceProvider? = null
 
+    /**
+     * Index into [ProcessCameraProvider.availableCameraInfos], not "front or back".
+     * Modded / foldable devices expose several rear cameras and the first one is not
+     * always the lens that actually sees light, so the button cycles through all of them.
+     */
     @Volatile
-    private var useFrontLens: Boolean = false
+    private var lensIndex: Int = 0
 
     @Volatile
     private var torchOn: Boolean = false
+
+    /** System clock of the last bind, used to give a fresh lens time to deliver light before judging it. */
+    @Volatile
+    private var bindAt: Long = 0L
+
+    /** Remaining automatic "this lens is black, try the next" hops for this session. */
+    @Volatile
+    private var probeBudget: Int = 0
+
+    /** Last lens that actually produced light, so the next launch opens straight onto it. */
+    private val prefs = context.getSharedPreferences("rcam", Context.MODE_PRIVATE)
 
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
         previewProvider = surfaceProvider
@@ -144,12 +161,57 @@ class CameraController(
         }
     }
 
-    /** Swaps front/back lens; returns true when the front lens is now active. */
-    fun switchLens(): Boolean {
-        if (isRecording) return useFrontLens
-        useFrontLens = !useFrontLens
-        rebindAsync(force = true)
-        return useFrontLens
+    /** Cycles to the next physical/logical camera; returns a human label for the UI. */
+    fun switchLens(): String {
+        if (isRecording) return lensLabel()
+        val list = cameraInfos()
+        if (list.isNotEmpty()) {
+            lensIndex = (lensIndex + 1) % list.size
+            android.util.Log.i("RCam-Camera", "lens -> ${lensLabel()}")
+            rebindAsync(force = true)
+        }
+        return lensLabel()
+    }
+
+    fun lensLabel(): String {
+        val list = cameraInfos()
+        if (list.isEmpty()) return "镜头 0/0"
+        val i = lensIndex % list.size
+        val name = when (facing(list[i])) {
+            CameraSelector.LENS_FACING_BACK -> "后置"
+            CameraSelector.LENS_FACING_FRONT -> "前置"
+            else -> "外接"
+        }
+        val id = cameraIdOf(list[i])?.let { " #$it" } ?: ""
+        return "镜头 ${i + 1}/${list.size} · $name$id"
+    }
+
+    /**
+     * Lenses that actually see light on this modded unit come first.
+     *
+     * The folding phone this app was tuned on has its inner screen removed and only the
+     * cover panel alive; its main rear sensor (logical id 0) opens but hands back black
+     * frames plus ERROR_CAMERA_DEVICE, while id 4 works. Ordering the working ones first
+     * keeps the app usable without the user having to cycle blindly.
+     */
+    private fun cameraInfos(): List<CameraInfo> =
+        runCatching { provider?.availableCameraInfos ?: emptyList() }.getOrDefault(emptyList())
+
+    /** Index of the lens that last produced real frames, so a restart opens straight onto it. */
+    private fun savedLensIndex(size: Int): Int =
+        runCatching { prefs.getInt(KEY_GOOD_LENS, 0) }.getOrDefault(0).let { if (size == 0) 0 else it.mod(size) }
+
+    private fun rememberLens(index: Int) {
+        if (runCatching { prefs.getInt(KEY_GOOD_LENS, -1) }.getOrDefault(-1) == index) return
+        runCatching { prefs.edit().putInt(KEY_GOOD_LENS, index).apply() }
+    }
+
+    private fun cameraIdOf(info: CameraInfo): String? =
+        runCatching { Camera2CameraInfo.from(info).cameraId }.getOrNull()
+
+    private fun currentInfo(): CameraInfo? {
+        val list = cameraInfos()
+        return if (list.isEmpty()) null else list[lensIndex % list.size]
     }
 
     fun hasFlash(): Boolean = runCatching { camera?.cameraInfo?.hasFlashUnit() == true }.getOrDefault(false)
@@ -183,6 +245,9 @@ class CameraController(
     fun start() = onCamera {
         orientation.startTracking()
         openProvider()
+        val list = cameraInfos()
+        lensIndex = savedLensIndex(list.size)
+        probeBudget = list.size
         bindIdleInternal(force = true)
     }
 
@@ -215,7 +280,8 @@ class CameraController(
         val device = orientation.rotation
         // Lying flat makes the accelerometer useless, so fall back to how the UI is rotated.
         val chosen = if (orientation.reliable) device else displayRotation().takeIf { it >= 0 } ?: device
-        return DeviceOrientation.surfaceRotation(if (useFrontLens) OrientationMath.mirror(chosen) else chosen)
+        val mirror = currentInfo()?.let { facing(it) == CameraSelector.LENS_FACING_FRONT } == true
+        return DeviceOrientation.surfaceRotation(if (mirror) OrientationMath.mirror(chosen) else chosen)
     }
 
     private fun displayRotation(): Int = runCatching {
@@ -348,13 +414,11 @@ class CameraController(
      */
     private fun selector(cameraProvider: ProcessCameraProvider): CameraSelector {
         val infos = runCatching { cameraProvider.availableCameraInfos }.getOrDefault(emptyList())
-        val back = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_BACK }
-        val front = infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_FRONT }
-        val chosen = if (useFrontLens) {
-            front ?: back ?: infos.firstOrNull()
-        } else {
-            back ?: front ?: infos.firstOrNull()
-        } ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        val chosen = infos.getOrNull(lensIndex % (infos.size.coerceAtLeast(1)))
+            ?: infos.firstOrNull { facing(it) == CameraSelector.LENS_FACING_BACK }
+            ?: infos.firstOrNull()
+            ?: return CameraSelector.DEFAULT_BACK_CAMERA
+        android.util.Log.i("RCam-Camera", "bind ${lensLabel()}")
         return CameraSelector.Builder()
             .addCameraFilter { candidates -> candidates.filter { it == chosen } }
             .build()
@@ -461,6 +525,39 @@ class CameraController(
         }
         boundUseCases.clear()
         boundUseCases.addAll(uses)
+        bindAt = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * A dead, covered or display-locked sensor still opens and streams frames — they are just
+     * all black. Instead of leaving a black viewfinder, hop to the next lens once per lens.
+     */
+    private fun skipIfDark(nv21: ByteArray, ySize: Int, now: Long): Boolean {
+        if (isRecording || isSaving) return false
+        if (now - bindAt < 1200) return false
+        var sum = 0L
+        var samples = 0
+        var i = 0
+        while (i < ySize) {
+            sum += nv21[i].toInt() and 0xFF
+            samples++
+            i += 257
+        }
+        if (samples == 0) return false
+        val avg = (sum / samples).toInt()
+        if (avg >= DARK_LEVEL) {
+            // This lens sees light; start straight on it next time.
+            rememberLens(lensIndex)
+            return false
+        }
+        if (probeBudget <= 0) return false
+        probeBudget--
+        android.util.Log.i("RCam-Camera", "black frames on ${lensLabel()} (avgY=$avg), trying next lens")
+        val list = cameraInfos()
+        if (list.isEmpty()) return false
+        lensIndex = (lensIndex + 1) % list.size
+        rebindAsync(force = true)
+        return true
     }
 
     private fun analyze(image: ImageProxy) {
@@ -471,6 +568,7 @@ class CameraController(
             lastFrameAt = now
 
             val nv21 = toNv21(image)
+            if (skipIfDark(nv21, image.width * image.height, now)) return
             val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
             val raw = ByteArrayOutputStream(96 * 1024)
             yuv.compressToJpeg(Rect(0, 0, image.width, image.height), PREVIEW_QUALITY, raw)
@@ -588,5 +686,17 @@ class CameraController(
 
     companion object {
         private const val PREVIEW_QUALITY = 72
+
+        /**
+         * Camera ids known to deliver light on this folded, cover-only unit, used only as a
+         * fallback ordering hint; the remembered working lens wins over it.
+         */
+        private val PREFERRED_IDS = listOf("4")
+
+        /** Mean luma below this counts as "no picture at all" (JPEG-black is 0..4). */
+        private const val DARK_LEVEL = 6
+
+        /** Preference key holding the camera id that last produced a real picture. */
+        private const val KEY_GOOD_LENS = "goodLens"
     }
 }

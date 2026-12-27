@@ -75,7 +75,7 @@ class CameraServerService : LifecycleService() {
         }.getOrDefault(false)
     }
 
-    fun switchLens(): Boolean = runCatching { backend?.cameraState()?.switchLens() == true }.getOrDefault(false)
+    fun switchLens(): String = runCatching { backend?.cameraState()?.switchLens() ?: "" }.getOrDefault("")
 
     fun hasFlash(): Boolean = runCatching { backend?.cameraState()?.hasFlash() == true }.getOrDefault(false)
 

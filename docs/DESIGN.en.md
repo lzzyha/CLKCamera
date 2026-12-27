@@ -87,6 +87,18 @@ When a remote pressed the shutter, nothing moved on the camera screen, so anyone
 - Gear at top right opens settings. The two old "start/stop service" buttons are replaced by system `Switch` rows (whole row tappable); the three action buttons are 48dp rounded with ripples, matching Android touch conventions.
 - Two QR codes remain: "join camera Wi-Fi" (`WIFI:T:WPA;S:...;P:...;;`, which the iOS camera app can join directly) and "bind with WeChat" (`rcam://pair?...`). The PIN is still generated and still used for QR and BLE auth, but is no longer shown as large text — scanning covers the typing case.
 
+### 2.8 Lens self-selection on a folded, cover-only unit
+
+When a foldable has its inner screen removed and the cover panel is the only display, the logical main camera may no longer see anything. On this unit CameraX reports `camera 0`: it opens and even streams frames, but every frame is black and the system log shows `ERROR_CAMERA_DEVICE`; vivo also pops "unfold the phone to use the camera". `camera 1` is the one that actually delivers a picture.
+
+The fallback is three layers deep and hard-codes no model:
+
+1. Mean luma is sampled from analysis frames (one Y byte every 257), and a lens still below 6 after 1.2 s of binding counts as "black".
+2. A black lens triggers a hop to the next one, at most one full round per session, so it never ping-pongs.
+3. As soon as a lens delivers a real picture, its index is stored in the `rcam` preference `goodLens` and reused on the next start, skipping the 1.2 s black window.
+
+The label reads "lens 2/2 · back #1", showing both the position and the camera id; pressing the lens button still overrides the automatic choice.
+
 ## 3. Web console (`/ui`)
 
 - One page, no framework, no build step, assembled as a string by `WebUiPage`. The camera side should not need a Node toolchain, and it must work offline.

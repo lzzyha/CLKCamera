@@ -753,8 +753,8 @@ class MainActivity : ComponentActivity() {
                 toast("本机只有一个摄像头")
                 return@launch
             }
-            val front = withContext(Dispatchers.IO) { service.switchLens() }
-            toast(if (front) "已切到前置镜头" else "已切到后置镜头")
+            val label = withContext(Dispatchers.IO) { service.switchLens() }
+            toast(if (label.isEmpty()) "已切换镜头" else label)
         }
     }
 

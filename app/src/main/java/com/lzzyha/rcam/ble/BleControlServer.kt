@@ -260,6 +260,7 @@ class BleControlServer(
 
     private fun dispatch(device: BluetoothDevice, text: String) {
         val session = sessions.getOrPut(device.address) { BleProtocol.Session() }
+        Log.d(TAG, "rx ${device.address} <- ${text.take(24)}")
         val result = runCatching { protocol.handle(session, text) }
             .getOrElse {
                 Log.w(TAG, "protocol error: ${it.message}")
