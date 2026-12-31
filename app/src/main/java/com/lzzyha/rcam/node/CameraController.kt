@@ -20,6 +20,8 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCase
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
@@ -227,18 +229,66 @@ class CameraController(
 
     fun lensCount(): Int = runCatching { provider?.availableCameraInfos?.size ?: 0 }.getOrDefault(0)
 
-    /** Supported zoom range (1f..1f when the device exposes no zoom). */
+    /**
+     * Supported zoom range, floored at 1x on this unit.
+     *
+     * The X Flip's ultra-wide (physical id 3, f=2.28) is healthy: the stock vivo camera shows a
+     * real 0.6x picture. But every third-party client gets all-black frames from it. Verified with
+     * raw Camera2 on logical camera "1": avgY 107 at 1x, 0 at 0.6x — mid-session switch, zoom set in
+     * session parameters, vendor tag `vivo.control.zoom_ratio` alone or together with
+     * `CONTROL_ZOOM_RATIO`, and even a clone of the stock camera's whole 119-key request (scene mode,
+     * streamsUsage, crop region, JPEG stream included) all stay black. The block is per client inside
+     * the vivo camera stack, not in our request, so 0.6x is not offered. [setVendorZoom] is kept for
+     * the day that restriction is lifted.
+     */
     fun zoomRange(): Pair<Float, Float> = runCatching {
         val state = camera?.cameraInfo?.zoomState?.value ?: return@runCatching 1f to 1f
-        state.minZoomRatio to state.maxZoomRatio
+        maxOf(state.minZoomRatio, MIN_USABLE_ZOOM) to state.maxZoomRatio
     }.getOrDefault(1f to 1f)
 
-    fun currentZoom(): Float =
-        runCatching { camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f }.getOrDefault(1f)
+    /** Effective zoom, including the vendor-driven ultra-wide step that CameraX cannot report. */
+    @Volatile
+    private var effectiveZoom: Float = 1f
+
+    fun currentZoom(): Float = effectiveZoom
+
+    /** System clock of the last zoom change; the stream can stay black briefly while the lens hands off. */
+    @Volatile
+    private var zoomChangedAt: Long = 0L
+
+    private val vendorZoomKey = android.hardware.camera2.CaptureRequest.Key<Float>(
+        "vivo.control.zoom_ratio", Float::class.javaObjectType,
+    )
+
+    /** Push a zoom value into the vivo HAL's own zoom pipeline (applies to every bound use case). */
+    private fun setVendorZoom(value: Float): Boolean {
+        val control = camera?.cameraControl ?: return false
+        return runCatching {
+            val options = androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(vendorZoomKey, value)
+                .build()
+            androidx.camera.camera2.interop.Camera2CameraControl.from(control)
+                .setCaptureRequestOptions(options)
+            true
+        }.getOrElse {
+            android.util.Log.w("RCam-Camera", "vendor zoom $value failed: $it")
+            false
+        }
+    }
 
     fun setZoom(ratio: Float): Boolean = runCatching {
         val range = zoomRange()
-        camera?.cameraControl?.setZoomRatio(ratio.coerceIn(range.first, range.second))
+        val target = ratio.coerceIn(range.first, range.second)
+        zoomChangedAt = SystemClock.elapsedRealtime()
+        val control = camera?.cameraControl ?: return@runCatching false
+        if (target < 0.95f && setVendorZoom(target)) {
+            // Ultra-wide: leave CameraX at 1x, the vivo HAL does the lens switch itself.
+            control.setZoomRatio(1f)
+        } else {
+            setVendorZoom(1f)
+            control.setZoomRatio(target.coerceAtLeast(1f))
+        }
+        effectiveZoom = target
         true
     }.getOrDefault(false)
 
@@ -246,6 +296,10 @@ class CameraController(
         orientation.startTracking()
         openProvider()
         val list = cameraInfos()
+        android.util.Log.i(
+            "RCam-Camera",
+            "available cameras: " + list.joinToString { "id=${cameraIdOf(it)} facing=${facing(it)} zoom=${runCatching { it.zoomState.value?.minZoomRatio }.getOrNull()}..${runCatching { it.zoomState.value?.maxZoomRatio }.getOrNull()}" },
+        )
         lensIndex = savedLensIndex(list.size)
         probeBudget = list.size
         bindIdleInternal(force = true)
@@ -466,6 +520,19 @@ class CameraController(
         val capture = imageCapture ?: ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(settings.photoQuality)
+            // Cap stills at the ultra-wide's native maximum (4032x3024). The logical camera also
+            // offers 4096x3072 (main sensor only); with a 4096-wide JPEG stream bound, zooming
+            // below 1x to the ultra-wide on this HAL yields black frames for the whole session.
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(ULTRAWIDE_MAX_WIDTH, ULTRAWIDE_MAX_HEIGHT),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                        ),
+                    )
+                    .build(),
+            )
             .build()
         capture.targetRotation = captureRotation()
         val analysis = imageAnalysis ?: buildAnalysis(width, height)
@@ -522,6 +589,8 @@ class CameraController(
         val added = if (force) uses else uses.filter { new -> boundUseCases.none { it === new } }
         if (added.isNotEmpty()) {
             camera = provider.bindToLifecycle(lifecycleOwner, selector(provider), *added.toTypedArray())
+            // A fresh Camera object loses the vendor capture-request options; re-apply the ultra-wide step.
+            if (effectiveZoom < 0.95f) setVendorZoom(effectiveZoom)
         }
         boundUseCases.clear()
         boundUseCases.addAll(uses)
@@ -535,6 +604,12 @@ class CameraController(
     private fun skipIfDark(nv21: ByteArray, ySize: Int, now: Long): Boolean {
         if (isRecording || isSaving) return false
         if (now - bindAt < 1200) return false
+        // Below 1x the logical camera hands off to its ultra-wide lens; black frames there are
+        // a zoom problem, not a dead lens, so never hop lenses (or reset zoom) because of them.
+        if (currentZoom() < 0.95f) return false
+        // Handing the stream back from the ultra-wide to the main lens can take a moment and
+        // show black frames meanwhile; only a lens that stays dark is actually dead.
+        if (now - zoomChangedAt < ZOOM_SETTLE_MS) return false
         var sum = 0L
         var samples = 0
         var i = 0
@@ -695,6 +770,17 @@ class CameraController(
 
         /** Mean luma below this counts as "no picture at all" (JPEG-black is 0..4). */
         private const val DARK_LEVEL = 6
+
+        /** Grace period after a zoom change before black frames may be blamed on the lens. */
+        private const val ZOOM_SETTLE_MS = 2000L
+
+        /** Largest still this camera can output (also bounds the 1x preview bound). */
+        private const val ULTRAWIDE_MAX_WIDTH = 4032
+        private const val ULTRAWIDE_MAX_HEIGHT = 3024
+
+        /** Smallest zoom step offered. 0.6x is hidden: the vivo HAL hands third-party clients black
+         *  ultra-wide frames (the stock camera gets a picture with the very same request). */
+        private const val MIN_USABLE_ZOOM = 1f
 
         /** Preference key holding the camera id that last produced a real picture. */
         private const val KEY_GOOD_LENS = "goodLens"

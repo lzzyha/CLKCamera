@@ -161,6 +161,10 @@ class MainActivity : ComponentActivity() {
             infoLayer,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        // Landscape is locked to the cover panel's natural orientation (display rotation 0),
+        // which sits 180° away from how the folded phone is held: turn the whole tree upside
+        // down so text, buttons and the preview all appear upright to the person looking at it.
+        root.rotation = 180f
         return root
     }
 
@@ -175,6 +179,13 @@ class MainActivity : ComponentActivity() {
             previewView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        // The cover panel is a secondary display mounted 270° off and soft-locked to rotation 3
+        // (SuperXflip sets `wm user-rotation -d 1 lock 3`). CameraX's PreviewView computes its
+        // transform from the display rotation, which lands a quarter turn away from the UI and
+        // from the photos saved on disk. Lay the view out landscape and turn it back 90° CCW.
+        layer.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            applyCoverPreviewRotation(right - left, bottom - top)
+        }
         // Shutter flash: covers the image only, so the buttons below never blink.
         flashView = View(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -260,10 +271,12 @@ class MainActivity : ComponentActivity() {
         ).apply { topMargin = dp(22) }
         layer.addView(recBadge, badgeParams)
 
-        // bottom bar: gallery (left) · shutter + record (center) · lens swap (right)
-        val bottom = LinearLayout(this).apply {
+        // Landscape layout for the 682x422 cover panel: shutter + record live in a vertical
+        // column on the right edge (like a handheld camera's thumb controls), while the gallery,
+        // lens swap and zoom strip sit bottom-left over the viewfinder.
+        val leftPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(24))
+            setPadding(dp(20), dp(12), dp(28), dp(16))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(0xE6100820.toInt(), 0x00000000),
@@ -271,13 +284,12 @@ class MainActivity : ComponentActivity() {
         }
         zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.START
             visibility = View.GONE
         }
-        bottom.addView(zoomRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        leftPanel.addView(zoomRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { bottomMargin = dp(10) })
-        val barRow = FrameLayout(this)
         galleryThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
@@ -315,9 +327,6 @@ class MainActivity : ComponentActivity() {
             leftMargin = dp(5); topMargin = dp(4)
         })
         thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(52), dp(52)))
-        val galleryParams = FrameLayout.LayoutParams(dp(66), dp(64), Gravity.START or Gravity.CENTER_VERTICAL)
-        barRow.addView(thumbStack, galleryParams)
-
         val flipGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLIP; tint = Color.WHITE }
         val flipButton = FrameLayout(this).apply {
             background = ovalBg(0x1FFFFFFF)
@@ -326,13 +335,24 @@ class MainActivity : ComponentActivity() {
             applyRipple(this)
         }
         flipButton.addView(flipGlyph, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
-        val flipParams = FrameLayout.LayoutParams(dp(46), dp(46), Gravity.END or Gravity.CENTER_VERTICAL)
-        barRow.addView(flipButton, flipParams)
 
-        val cluster = LinearLayout(this).apply {
+        val leftRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
+            gravity = Gravity.CENTER_VERTICAL
         }
+        leftRow.addView(thumbStack, LinearLayout.LayoutParams(dp(66), dp(64)))
+        leftRow.addView(flipButton, LinearLayout.LayoutParams(dp(46), dp(46)).apply { leftMargin = dp(14) })
+        leftPanel.addView(leftRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+        layer.addView(
+            leftPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START,
+            ),
+        )
+
         fun label(text: String): TextView = text(text, 12f, false, Gravity.CENTER).apply {
             setTextColor(0xF2FFFFFF.toInt())
             letterSpacing = 0.1f
@@ -375,21 +395,28 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = dp(9) })
         }
 
-        cluster.addView(shutterColumn)
-        cluster.addView(recordColumn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(36) })
-
-        barRow.addView(
-            cluster,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
-        )
-        bottom.addView(barRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ))
+        // Right edge: shutter on top, record below, each with its caption.
+        val rightPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(26), dp(12), dp(18), dp(12))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.RIGHT_LEFT,
+                intArrayOf(0xE6100820.toInt(), 0x00000000),
+            )
+            addView(shutterColumn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            addView(recordColumn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) })
+        }
         layer.addView(
-            bottom,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+            rightPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL,
+            ),
         )
         return layer
     }
@@ -426,13 +453,14 @@ class MainActivity : ComponentActivity() {
         chip.text = sb
     }
 
-    /** Rebuilds the 0.5x/1x/3x pills from the camera's actual zoom range. */
+    /** Rebuilds the 1x/3x/5x pills from the camera's usable zoom range (below 1x is black on this unit). */
     private fun refreshZoomChips() {
         val service = CameraServerService.current ?: return
         val range = service.zoomRange() ?: return
         val (min, max) = range
         val targets = ArrayList<Float>()
-        if (min < 0.95f) targets.add(0.5f)
+        // Only add a sub-1x step if the camera really offers one below 1x (not the case here).
+        if (min < 0.95f) targets.add(kotlin.math.round(min * 10f) / 10f)
         targets.add(1f)
         if (max >= 2.9f) targets.add(3f)
         if (max >= 4.9f) targets.add(5f)
@@ -687,6 +715,45 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------------------------------------------------------------- camera actions
+
+    private fun currentDisplay(): android.view.Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display
+        else @Suppress("DEPRECATION") windowManager.defaultDisplay
+
+    /**
+     * CameraX computes its preview transform from `display.rotation`. On the vivo X Flip cover
+     * panel that rotation (3, locked by SuperXflip) does not describe the panel's mounting, so
+     * the viewfinder ends up rotated 90° clockwise against the UI text and against the saved
+     * photo. Counter-rotate the whole PreviewView: lay it out with swapped width/height (so the
+     * FILL_CENTER crop is computed for the final portrait frame instead of a wrong one) and turn
+     * it -90°. The default display is left untouched.
+     */
+    private fun applyCoverPreviewRotation(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val d = currentDisplay() ?: return
+        val quarterTurn = d.displayId != android.view.Display.DEFAULT_DISPLAY &&
+            d.rotation == android.view.Surface.ROTATION_270
+        val lp = previewView.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (!quarterTurn) {
+            if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT || previewView.rotation != 0f
+            ) {
+                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                previewView.layoutParams = lp
+                previewView.rotation = 0f
+            }
+            return
+        }
+        if (lp.width == height && lp.height == width &&
+            lp.gravity == Gravity.CENTER && previewView.rotation == -90f
+        ) return
+        lp.width = height
+        lp.height = width
+        lp.gravity = Gravity.CENTER
+        previewView.layoutParams = lp
+        previewView.rotation = -90f
+    }
 
     private fun attachPreview() {
         val service = CameraServerService.current ?: return

@@ -10,6 +10,8 @@
         android:required="false" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 超广角（0.6x）在这台机器上只以 system-only 物理相机暴露，需要特权相机权限才能枚举/打开 -->
+    <uses-permission android:name="android.permission.SYSTEM_CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- The web album shows the whole device gallery, not just our own captures. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -78,7 +80,7 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
-            android:screenOrientation="portrait">
+            android:screenOrientation="landscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
