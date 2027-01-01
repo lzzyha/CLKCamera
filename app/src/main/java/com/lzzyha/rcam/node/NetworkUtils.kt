@@ -10,8 +10,31 @@ object NetworkUtils {
 
     private data class Candidate(val name: String, val ip: String, val priority: Int)
 
-    /** Best-effort IPv4 address of the interface that is currently serving clients. */
-    fun localIpv4(): String? = pick(stationInterface = null, preferHotspot = false)
+    /**
+     * IPv4 clients should use: the station (Wi-Fi) interface when connected, else
+     * any private IPv4. The active network must win over interface enumeration
+     * order — vivo keeps a stale address on the old hotspot interface (wlan2)
+     * after switching back to station mode, and enumeration would pick it first.
+     */
+    fun localIpv4(context: Context? = null): String? {
+        if (context != null) {
+            stationIpv4(context)?.let { return it }
+        }
+        return pick(stationInterface = null, preferHotspot = false)
+    }
+
+    /** IPv4 of the active network's interface, straight from LinkProperties. */
+    private fun stationIpv4(context: Context): String? = try {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val lp = cm?.getLinkProperties(cm.activeNetwork)
+        lp?.linkAddresses
+            ?.map { it.address }
+            ?.filterIsInstance<Inet4Address>()
+            ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+            ?.hostAddress
+    } catch (ignored: Exception) {
+        null
+    }
 
     /**
      * IPv4 address of the softap interface, which is what hotspot clients must use.

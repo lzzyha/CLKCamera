@@ -99,7 +99,7 @@ class CameraNodeBackend(
             androidVersion = Build.VERSION.RELEASE ?: "?",
             appVersion = appVersion,
             port = port,
-            ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "0.0.0.0" },
+            ip = hot.ip.ifBlank { NetworkUtils.localIpv4(context) ?: "0.0.0.0" },
             wifiMode = if (hot.enabled) "hotspot" else "wifi",
             ssid = hot.ssid,
         )
@@ -408,7 +408,7 @@ class CameraNodeBackend(
 
     override fun pairingQr(): String {
         val hot = hotspot.current()
-        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "" }
+        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4(context) ?: "" }
         val builder = StringBuilder("rcam://pair")
         builder.append("?h=").append(enc(ip))
         builder.append("&p=").append(port)
@@ -426,7 +426,7 @@ class CameraNodeBackend(
     /** Address the phone should open in Safari when it is already on the camera hotspot. */
     fun webUiUrl(): String {
         val hot = hotspot.current()
-        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4() ?: "" }
+        val ip = hot.ip.ifBlank { NetworkUtils.localIpv4(context) ?: "" }
         // 带上当前配对码：扫码打开就直接进控制页，不用手输数字。页面登录成功后会清掉地址里的码。
         return if (ip.isBlank()) "" else "http://$ip:$port/ui?c=${auth.currentPin()}"
     }

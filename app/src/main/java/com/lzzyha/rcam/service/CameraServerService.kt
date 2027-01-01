@@ -140,13 +140,39 @@ class CameraServerService : LifecycleService() {
 
     fun loopActive(): Boolean = runCatching { backend?.loopActive() == true }.getOrDefault(false)
 
+    // Wi-Fi switches (hotspot ↔ home router) change the address clients must use;
+    // republish on any default-network change so the IP line/QR never go stale.
+    private var netCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
         Notifications.ensureChannel(this)
         startForegroundSafely(android.R.drawable.ic_menu_camera, "正在启动…")
         acquireWakeLock()
+        runCatching {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) { refreshAddress() }
+                override fun onLost(network: android.net.Network) { refreshAddress() }
+                override fun onLinkPropertiesChanged(
+                    network: android.net.Network,
+                    lp: android.net.LinkProperties,
+                ) { refreshAddress() }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        }
         lifecycleScope.launch { boot() }
+    }
+
+    private fun refreshAddress() {
+        if (!started) return
+        lifecycleScope.launch {
+            delay(300)   // let LinkProperties settle before reading the new address
+            publishState()
+            updateNotification()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -281,7 +307,7 @@ class CameraServerService : LifecycleService() {
         val node = backend ?: return
         NodeState.pin.value = node.auth.currentPin()
         NodeState.port.value = node.port
-        NodeState.ip.value = NetworkUtils.localIpv4() ?: "-"
+        NodeState.ip.value = NetworkUtils.localIpv4(this) ?: "-"
         NodeState.ips.value = NetworkUtils.allIpv4(this)
         val hot = node.hotspotState()
         NodeState.hotspotOn.value = hot.enabled
@@ -298,7 +324,7 @@ class CameraServerService : LifecycleService() {
         val node = backend ?: return
         val text = if (NodeState.running.value) {
             val hot = node.hotspotState()
-            val address = if (hot.enabled) "${hot.ip}:${node.port}" else "${NetworkUtils.localIpv4() ?: "-"}:${node.port}"
+            val address = if (hot.enabled) "${hot.ip}:${node.port}" else "${NetworkUtils.localIpv4(this) ?: "-"}:${node.port}"
             "地址 $address · 配对码 ${node.auth.currentPin()}" + if (hot.enabled) " · 热点 ${hot.ssid}" else ""
         } else {
             "未运行：${NodeState.error.value}"
@@ -385,6 +411,12 @@ class CameraServerService : LifecycleService() {
         NodeState.remoteCount.value = 0
         NodeState.remoteOn.value = false
         if (current === this) current = null
+        runCatching {
+            netCallback?.let {
+                getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(it)
+            }
+        }
+        netCallback = null
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
         Thread({
