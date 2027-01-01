@@ -59,6 +59,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var webIcon: GlyphView
     private lateinit var ipView: TextView
     private lateinit var recBadge: TextView
+    // Top-bar anchors for centering the REC badge in the gap between lamps and keys.
+    private lateinit var lampRow: LinearLayout
+    private lateinit var topBar: LinearLayout
     private lateinit var shutter: FrameLayout
     private lateinit var shutterGlyph: GlyphView
     private lateinit var shutterLabel: TextView
@@ -344,7 +347,7 @@ class MainActivity : ComponentActivity() {
         // top bar: left = three status lamps (service / remote / web) with the
         // ip:port line beneath them — tapping this area opens the info/QR page
         // (the old gear key was dropped); right = torch/tune keys, right-aligned.
-        val top = LinearLayout(this).apply {
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP   // user: lamps, REC and keys all top-aligned
             setPadding(dp(10), dp(UiToken.S2), dp(8), dp(UiToken.S1))
@@ -369,7 +372,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { showInfo(true) }
             // Lamps match the torch/tune keys: same 36dp glass circle, 16.5dp glyph
             // (user: "三个图标与两个按钮大小一致"). Tint still signals live vs gray.
-            val iconRow = LinearLayout(this@MainActivity).apply {
+            lampRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.TOP
                 listOf(serviceIcon, remoteIcon, webIcon).forEachIndexed { i, icon ->
@@ -382,7 +385,7 @@ class MainActivity : ComponentActivity() {
                     })
                 }
             }
-            addView(iconRow, LinearLayout.LayoutParams(
+            addView(lampRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
             addView(ipView, LinearLayout.LayoutParams(
@@ -390,7 +393,7 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = dp(2) })
         }
         // weight=1 pushes the torch/tune keys to the right edge (user request).
-        top.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
@@ -404,7 +407,7 @@ class MainActivity : ComponentActivity() {
         val torchParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
             rightMargin = dp(3)   // gaps shrink with the buttons
         }
-        top.addView(torchButton, torchParams)
+        topBar.addView(torchButton, torchParams)
 
         // Quick camera settings (resolution / fps / EIS / WB / grid / level / interval).
         val tuneButton = FrameLayout(this).apply {
@@ -421,14 +424,14 @@ class MainActivity : ComponentActivity() {
             },
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
-        top.addView(tuneButton, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+        topBar.addView(tuneButton, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
             rightMargin = dp(3)
         })
 
         // Gear key removed: its only job was opening the info page, which the
         // status-lamp area now does (user request).
         layer.addView(
-            top,
+            topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
 
@@ -448,13 +451,28 @@ class MainActivity : ComponentActivity() {
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             dp(36),
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL,   // user: REC centered both ways
+            Gravity.TOP or Gravity.START,
         ).apply {
             // Same top line as the lamps and torch/tune keys (bar paddingTop = S2 = 8dp);
             // with the matching 36dp height the badge is centered vertically too.
             topMargin = dp(UiToken.S2)
         }
         layer.addView(recBadge, badgeParams)
+        // Horizontal centering is NOT panel-center: the badge must sit in the middle
+        // of the gap between the lamps' right edge and the torch key's left edge
+        // (user: panel-center overlapped the lamps). Measure both anchors after
+        // layout and translate; re-run whenever the bar re-lays out (torch may hide).
+        fun positionRecBadge() {
+            if (recBadge.visibility != View.VISIBLE || recBadge.width == 0 || lampRow.width == 0) return
+            val lampRect = android.graphics.Rect(0, 0, lampRow.width, lampRow.height)
+            layer.offsetDescendantRectToMyCoords(lampRow, lampRect)
+            val torchRect = android.graphics.Rect(0, 0, torchButton.width, torchButton.height)
+            layer.offsetDescendantRectToMyCoords(torchButton, torchRect)
+            val mid = (lampRect.right + torchRect.left) / 2f
+            recBadge.translationX = mid - recBadge.width / 2f
+        }
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionRecBadge() }
+        recBadge.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionRecBadge() }
 
         // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
         // on the right edge; bottom band = one centered group of swipeable mode strip
