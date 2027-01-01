@@ -16,7 +16,16 @@ import kotlin.math.sin
  */
 class GlyphView(context: Context) : View(context) {
 
-    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR, POWER, BT, WEB }
+    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR, POWER, BT, WEB, BATTERY }
+
+    /** 0..1 charge for Kind.BATTERY; anything outside means "unknown" (outline only). */
+    var level: Float = -1f
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
 
     var kind: Kind = Kind.SHUTTER
         set(value) {
@@ -87,6 +96,30 @@ class GlyphView(context: Context) : View(context) {
             Kind.BT -> drawBt(canvas, cx, cy, r)
 
             Kind.WEB -> drawWeb(canvas, cx, cy, r)
+
+            Kind.BATTERY -> drawBattery(canvas, cx, cy, r)
+        }
+    }
+
+    /** Horizontal cell: outline + terminal nub, fill bar proportional to [level]. */
+    private fun drawBattery(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        ring.strokeWidth = r * 0.16f
+        val bw = r * 1.44f   // body width
+        val bh = r * 0.84f   // body height
+        val left = cx - bw / 2f - r * 0.10f
+        rect.set(left, cy - bh / 2f, left + bw, cy + bh / 2f)
+        canvas.drawRoundRect(rect, r * 0.16f, r * 0.16f, ring)
+        // terminal nub on the right
+        rect.set(left + bw + r * 0.06f, cy - bh * 0.22f, left + bw + r * 0.22f, cy + bh * 0.22f)
+        canvas.drawRoundRect(rect, r * 0.06f, r * 0.06f, solid)
+        val lv = level
+        if (lv in 0f..1f) {
+            val pad = r * 0.16f
+            val innerW = (bw - pad * 2f) * lv
+            if (innerW > 0f) {
+                rect.set(left + pad, cy - bh / 2f + pad, left + pad + innerW, cy + bh / 2f - pad)
+                canvas.drawRoundRect(rect, r * 0.08f, r * 0.08f, solid)
+            }
         }
     }
 

@@ -401,6 +401,17 @@ class ApiRoutesTest {
         assertTrue(!reply.text.contains("http://cdn"))
     }
 
+    @Test
+    fun rootServesTheSameWebUi() {
+        // User request: the link works without /ui. Root must serve the full page,
+        // not the old plain-text banner; /ui stays for old bookmarks.
+        val root = call("GET", "/")
+        val ui = call("GET", "/ui")
+        assertEquals(200, root.status)
+        assertTrue(root.headers["content-type"]!!.startsWith("text/html"))
+        assertEquals(ui.text, root.text)
+    }
+
     // ---- remote controls: zoom / focus / EV / overlays ----
 
     @Test

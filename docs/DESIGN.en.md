@@ -89,6 +89,7 @@ When a remote pressed the shutter, nothing moved on the camera screen, so anyone
   - **Top bar**: three status lamps on the left (power = service, bluetooth = remote, globe = web console), colored when live (green / blue / amber) and gray otherwise; **the lamps wear the same 72px glass circles with 33px glyphs as the right-hand keys, and the whole row is top-aligned** (user: "make the three icons the same size as the two buttons"). A single `IP:port` line beneath them (shows "starting… / service off" when not running, "recording / saving…" while capturing). **The whole lamp area is tappable and opens the info/QR page** (the old gear key was dropped — opening that page was its only job). Torch / tune as two 72px round keys pushed to the right edge (75% of the old 96px; 60% felt too small on-device).
   - **Bottom band** (one centered group): the 延时/视频/照片 (timelapse/video/photo) mode strip at **75% of its previous size** (60×30dp cells, 10sp labels) + a 12dp gap + the unified shutter (36dp button, same height as the strip, 30dp glyph; photo = white ring, video = red with white square, timelapse = red with dot), **caption above the button** ("停止"/stop while recording); the whole group is horizontally centered at the bottom edge. The strip keeps its glass capsule background and amber selection slider, swipeable left/right (160ms decelerate animation). The album thumbnail stack floats **mid-left, vertically centered**.
   - **Right corridor**: 0.6x / 1x zoom pills stacked vertically (**2x dropped per user request** — digital zoom past 1x only crops pixels). The label box is a 28dp square so "0.6x" stays on one line and the pill background stays circular.
+  - **Battery readout**: cell icon + percent pinned bottom-left (3s refresh; green >20%, amber 10–20%, red ≤10%), read straight from the system BatteryManager so it shows even before the service starts.
   - **Status badges**: the REC timer has a fixed 36dp height (same as the circles, same top line) and is **horizontally centered in the actual gap between the lamps' right edge and the torch key's left edge** (both anchors measured after layout, then translationX; recomputed when the torch key hides) — not panel-center, which overlapped the lamps. Interval counter / loop segments keep their own left-aligned row below the top bar, single line ellipsized, tap to stop; interval and loop are mutually exclusive and share the slot.
   - **No auto time-lapse on boot**: `intervalSec` is a settings value (always >0) and no longer auto-starts shooting on launch/resume; it only resumes if the user left it running (`ui.intervalOn` flag), so an unattended converted unit never starts shooting by itself.
 - **Uniform 2x scale funnel**: `UiToken.SCALE = 2f`; every chrome dimension is authored at the original design value and multiplied through `UiToken.dp()/sp()`. All text uses `COMPLEX_UNIT_PX` — the cover panel has `font_scale=1.88`, so SP would be polluted by the system font scale a second time. Icon stroke widths, focus ring and spirit level scale with it; the composition grid is content, not chrome, and stays unscaled.
@@ -118,10 +119,11 @@ The label reads "lens 2/2 · back #1", showing both the position and the camera 
 6. **Verification timing**: notices only show for 2.2s and each adb command round-trips 1–2s, so "tap in one command, screencap in the next" always misses the window. Chain them in **one shell**: `input tap; sleep 1; screencap`.
 7. **The cover-display instance gets killed by the system**: after a chip pick triggers a rebuild, the display-1 MainActivity is occasionally reclaimed (cover panel goes black, only d0 remains in topResumedActivity). Recover with `am start --display 1 -n com.vivo.camera2pd/com.lzzyha.rcam.ui.MainActivity`. ROM behavior, not an app crash.
 
-## 3. Web console (`/ui`)
+## 3. Web console (root `/`, `/ui` kept for compatibility)
 
 - One page, no framework, no build step, assembled as a string by `WebUiPage`. The camera side should not need a Node toolchain, and it must work offline.
-- Login: no pairing code any more. When serving `/ui`, the camera substitutes `__RCAM_TOKEN__` with its current token, so the browser is authenticated on load and the address bar is cleaned. Old `?c=<pin>` / `?t=<token>` links still work. The trade-off: anyone on the same LAN who can open that address can control the camera — part of the "trusted network" assumption.
+- Entry: **the root path `/` serves the console directly** (user: the link should work without `/ui`); `/ui` is kept for old bookmarks/QR codes and returns the identical page.
+- Login: no pairing code any more. When serving the page, the camera substitutes `__RCAM_TOKEN__` with its current token, so the browser is authenticated on load and the address bar is cleaned. Old `?c=<pin>` / `?t=<token>` links still work. The trade-off: anyone on the same LAN who can open that address can control the camera — part of the "trusted network" assumption.
 - Album: grid plus "Select", chosen items outlined in magenta with a check ring, and a bar with "Cancel / Download (n) / Delete (n)". Download is one zip; delete uses `DELETE`.
 - Viewer: swipe left/right for previous/next (horizontal travel >45px and clearly larger than vertical, so vertical scrolling still works; video pages are exempt), header shows "file name + n of total", desktop supports ← → Esc, reaching the loaded end fetches the next page and preloads one image on each side.
 - Status: `/status` every 2 seconds; the chip in the header reflects whether the BLE remote is attached — this is how the web page knows the Mini Program is still online.
@@ -185,9 +187,9 @@ In a released Mini Program, `wx.request` may only reach registered HTTPS domains
 | DELETE | `/api/v1/media/:id` | delete, including the gallery copy |
 | GET/PUT | `/api/v1/settings` | capture settings |
 | GET/POST | `/api/v1/hotspot`, `/hotspot/start`, `/hotspot/stop` | hotspot state and control |
-| GET | `/ui` | built-in web console (`?c=` / `?t=` supported) |
+| GET | `/` or `/ui` | built-in web console (`?c=` / `?t=` supported; root is the primary entry, `/ui` kept for compatibility) |
 
-Everything except `/ui`, `/pair` and `/pairing` requires a bearer token (or `?t=`).
+Everything except `/`, `/ui`, `/pair` and `/pairing` requires a bearer token (or `?t=`).
 
 ## 7. BLE text protocol (summary)
 

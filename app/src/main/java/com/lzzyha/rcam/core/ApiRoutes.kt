@@ -34,15 +34,10 @@ class ApiRoutes(
     }
 
     private fun register() {
-        router.get("/") {
-            _, _ -> HttpResponse.text(
-                200,
-                "RmtCameraX ${backend.appVersion}\nCamera node is running.\nWeb UI: /ui\n",
-            )
-        }
-
         // Mobile web UI: no app, no signature, no developer account needed.
-        router.get("/ui") { _, _ ->
+        // Served at BOTH "/" (user: the link should work without /ui) and "/ui"
+        // (kept so old bookmarks/QR codes keep working).
+        val webUi: (HttpRequest, Map<String, String>) -> HttpResponse = { _, _ ->
             WebPresence.mark()
             HttpResponse(
                 200,
@@ -51,11 +46,13 @@ class ApiRoutes(
                     "Cache-Control" to "no-store",
                     "X-Content-Type-Options" to "nosniff",
                 ),
-                // Opening /ui on the LAN is the login: the page ships with the token
+                // Opening the page on the LAN is the login: it ships with the token
                 // baked in, so a desktop browser no longer asks for a pairing code.
                 WebUiPage.html.replace("__RCAM_TOKEN__", auth.currentToken()).toByteArray(Charsets.UTF_8),
             )
         }
+        router.get("/", webUi)
+        router.get("/ui", webUi)
 
         router.get("/health") {
             _, _ -> HttpResponse.json(200, Json.obj(

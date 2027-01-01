@@ -428,7 +428,8 @@ class CameraNodeBackend(
         val hot = hotspot.current()
         val ip = hot.ip.ifBlank { NetworkUtils.localIpv4(context) ?: "" }
         // 带上当前配对码：扫码打开就直接进控制页，不用手输数字。页面登录成功后会清掉地址里的码。
-        return if (ip.isBlank()) "" else "http://$ip:$port/ui?c=${auth.currentPin()}"
+        // 根路径就是控制页（用户要求链接不带 /ui）；/ui 仍保留兼容旧书签。
+        return if (ip.isBlank()) "" else "http://$ip:$port/?c=${auth.currentPin()}"
     }
 
     /** WiFi QR payload that iOS Camera can scan to join the hotspot directly. */

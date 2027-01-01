@@ -58,6 +58,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteIcon: GlyphView
     private lateinit var webIcon: GlyphView
     private lateinit var ipView: TextView
+    // Bottom-left battery readout: icon fill + percent text (user request).
+    private lateinit var batteryIcon: GlyphView
+    private lateinit var batteryText: TextView
     private lateinit var recBadge: TextView
     // Top-bar anchors for centering the REC badge in the gap between lamps and keys.
     private lateinit var lampRow: LinearLayout
@@ -670,9 +673,54 @@ class MainActivity : ComponentActivity() {
                 Gravity.END or Gravity.TOP,
             ).apply { topMargin = dp(62) },
         )
+
+        // Battery readout pinned bottom-left (user request): cell icon + percent.
+        // Green > 20%, amber 10–20%, red below; refreshed by the 3s ticker.
+        batteryIcon = GlyphView(this).apply { kind = GlyphView.Kind.BATTERY }
+        batteryText = text("", 11f, true, Gravity.START).apply {
+            setTextColor(0xF2FFFFFF.toInt())
+            setPadding(0, 0, 0, 0)
+            includeFontPadding = false
+            maxLines = 1
+        }
+        val batteryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(batteryIcon, LinearLayout.LayoutParams(dp(20), dp(14)))
+            addView(batteryText, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = dp(3) })
+        }
+        layer.addView(
+            batteryRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.BOTTOM,
+            ).apply { leftMargin = dp(10); bottomMargin = dp(6) },
+        )
+        refreshBattery()
         refreshModeStrip()
         refreshShutterForMode()
         return layer
+    }
+
+    /** Read the battery directly (no service dependency) and paint icon + percent. */
+    private fun refreshBattery() {
+        if (!::batteryIcon.isInitialized) return
+        val pct = runCatching {
+            val bm = getSystemService(android.os.BatteryManager::class.java)
+            bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        }.getOrDefault(-1)
+        val color = when {
+            pct < 0 -> 0xFF7E7391.toInt()
+            pct <= 10 -> 0xFFE53935.toInt()
+            pct <= 20 -> UiToken.ACCENT
+            else -> 0xFF34D07A.toInt()
+        }
+        batteryIcon.tint = color
+        batteryIcon.level = if (pct in 0..100) pct / 100f else -1f
+        batteryText.text = if (pct in 0..100) "$pct%" else "--"
+        batteryText.setTextColor(color)
     }
 
     /** 顶栏三枚状态图标：遥控器（蓝牙）/网页端，已连接彩色、否则灰。 */
@@ -1428,6 +1476,7 @@ class MainActivity : ComponentActivity() {
                     while (true) {
                         kotlinx.coroutines.delay(3000)
                         if (infoLayer.visibility == View.VISIBLE) render()
+                        if (cameraLayer.visibility == View.VISIBLE) refreshBattery()
                     }
                 }
                 launch {
@@ -1532,13 +1581,13 @@ class MainActivity : ComponentActivity() {
         if (running && !NodeState.recording.value) {
             runCatching { refreshZoomChips() }
         }
-        addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui?c=${NodeState.pin.value}"
+        addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/?c=${NodeState.pin.value}"
         val port = NodeState.port.value
         val others = NodeState.ips.value.filter { it != NodeState.ip.value }
         hotspotView.text = if (NodeState.hotspotOn.value) {
             val lines = ArrayList<String>()
             lines.add("热点 ${NodeState.ssid.value} · 密码 ${NodeState.hotspotPassword.value}")
-            others.forEach { lines.add("热点内打开 http://$it:$port/ui") }
+            others.forEach { lines.add("热点内打开 http://$it:$port/") }
             lines.joinToString("\n")
         } else {
             "热点未开启（可与手机连同一 Wi-Fi）"
