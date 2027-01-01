@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -20,6 +21,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -97,6 +99,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var levelView: LevelView
     private lateinit var settingsSheet: LinearLayout
     private lateinit var settingsScroll: ScrollView
+    // Full-screen dim behind the tune sheet: makes "tap outside to close" a real,
+    // visible target (the bare 660x390 card left only an ~11px rim to hit).
+    private lateinit var settingsBackdrop: FrameLayout
     private lateinit var intervalBadge: TextView
     private var sensorManager: android.hardware.SensorManager? = null
     private var accel: android.hardware.Sensor? = null
@@ -141,6 +146,52 @@ class MainActivity : ComponentActivity() {
         watchPhotoTick()
         maybeAskBatteryExemption()
         applyKioskChrome()
+        installBackGuard()
+    }
+
+    /**
+     * ★ Back / back-gesture guard. With no handler registered, the system back
+     * gesture (edge swipe) reached the Activity and finished it — on this
+     * cover-only unit that reads as "the whole camera app got swiped away, then
+     * a black screen". Now:
+     *  - sheet open  → close the sheet;
+     *  - info open   → close the info card;
+     *  - EV visible  → hide it;
+     *  - otherwise   → swallow. This is a kiosk viewfinder; there is nothing to
+     *    go "back" to, and finishing strands the cover panel black.
+     * The parked inner duplicate keeps the default (finish) behaviour — it is
+     * inert and must never interfere.
+     */
+    private fun installBackGuard() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (innerParked) {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    return
+                }
+                when {
+                    settingsBackdrop.visibility == View.VISIBLE -> settingsBackdrop.visibility = View.GONE
+                    infoLayer.visibility == View.VISIBLE -> showInfo(false)
+                    evPanel.visibility == View.VISIBLE -> hideEvPanel()
+                    else -> Unit   // kiosk: never finish from a stray edge swipe
+                }
+            }
+        })
+        // Exclude the left/right screen edges from the system back-gesture while
+        // this window is in front: an edge swipe inside the sheet was stealing
+        // the whole task. Content still scrolls normally; only the system gesture
+        // capture strip is narrowed. 24 design dp = 48px per side.
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.decorView.post {
+                val h = window.decorView.height.takeIf { it > 0 } ?: return@post
+                val w = dp(24).toInt()
+                window.decorView.systemGestureExclusionRects = listOf(
+                    Rect(0, 0, w, h),
+                    Rect(window.decorView.width - w, 0, window.decorView.width, h),
+                )
+            }
+        }
     }
 
     /**
@@ -379,12 +430,25 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = dp(52); leftMargin = dp(10) },   // same slot as intervalBadge: never coexist
         )
         buildSettingsSheet()
-        // At 2x the 9-row sheet exceeds the 422px panel height, so it lives in a
-        // ScrollView sized to the panel minus margins; the inner column keeps its
-        // natural height and scrolls. Width 340 design dp = 680px ~ full panel.
+        // Same modal pattern as the info card: a full-screen clickable dim behind
+        // the sheet. Tapping anywhere outside the card closes it — previously the
+        // only outside target was the ~11px rim around the 660x390 viewport, which
+        // is why the sheet felt impossible to dismiss.
+        settingsBackdrop = FrameLayout(this).apply {
+            setBackgroundColor(0xB3000000.toInt())
+            isClickable = true   // eat taps so they never reach the viewfinder
+            setOnClickListener { toggleSettingsSheet() }
+            addView(
+                settingsScroll,
+                FrameLayout.LayoutParams(dp(330), dp(195), Gravity.CENTER),
+            )
+            visibility = View.GONE
+        }
         layer.addView(
-            settingsScroll,
-            FrameLayout.LayoutParams(dp(330), dp(195), Gravity.CENTER),
+            settingsBackdrop,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
         )
 
         // top bar: left = three status lamps (service / remote / web) with the
@@ -455,7 +519,10 @@ class MainActivity : ComponentActivity() {
         // Quick camera settings (resolution / fps / EIS / WB / grid / level / interval).
         val tuneButton = FrameLayout(this).apply {
             background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
-            setOnClickListener { toggleSettingsSheet() }
+            setOnClickListener {
+                uiTrace("tune click -> toggle sheet (was visible=${settingsBackdrop.visibility == View.VISIBLE})")
+                toggleSettingsSheet()
+            }
             isClickable = true
             applyRipple(this)
         }
@@ -1027,7 +1094,7 @@ class MainActivity : ComponentActivity() {
                     if (!moved && held < 500) {
                         // While the sheet is open, a tap on the bare preview closes it
                         // instead of stealing focus.
-                        if (settingsScroll.visibility == View.VISIBLE) settingsScroll.visibility = View.GONE
+                        if (settingsBackdrop.visibility == View.VISIBLE) settingsBackdrop.visibility = View.GONE
                         else doFocus(downX, downY, lock = false)
                     }
                     true
@@ -1171,13 +1238,18 @@ class MainActivity : ComponentActivity() {
     private var sheetScrollY = 0
 
     private fun toggleSettingsSheet() {
-        if (settingsScroll.visibility == View.VISIBLE) {
-            settingsScroll.visibility = View.GONE
+        if (settingsBackdrop.visibility == View.VISIBLE) {
+            settingsBackdrop.visibility = View.GONE
+            uiTrace("sheet closed")
         } else {
             rebuildSettingsSheet()
             sheetScrollY = 0
-            settingsScroll.visibility = View.VISIBLE
             settingsScroll.scrollTo(0, 0)
+            settingsBackdrop.visibility = View.VISIBLE
+            settingsBackdrop.bringToFront()
+            uiTrace("sheet opened backdrop=${settingsBackdrop.width}x${settingsBackdrop.height} " +
+                "scroll=${settingsScroll.width}x${settingsScroll.height} vis=${settingsScroll.visibility} " +
+                "children=${settingsSheet.childCount}")
         }
     }
 
@@ -1215,7 +1287,8 @@ class MainActivity : ComponentActivity() {
             addView(settingsSheet, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             ))
-            visibility = View.GONE
+            // The backdrop starts GONE and owns our visibility; the scroll itself
+            // must stay VISIBLE or it never measures (0x0) and the sheet is blank.
             isClickable = true
         }
     }
@@ -1301,6 +1374,19 @@ class MainActivity : ComponentActivity() {
         val service = CameraServerService.current
         val s = service?.settings() ?: prefs.loadSettings()
         settingsSheet.removeAllViews()
+        // Header with an explicit close pill at the top-right (user request: the
+        // sheet was very hard to dismiss). Same pattern as the info card's 返回相机.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            text("调校", 14f, true, Gravity.START),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        header.addView(pill("返回相机") { toggleSettingsSheet() })
+        settingsSheet.addView(header)
+        settingsSheet.addView(space(UiToken.S2))
         settingsSheet.addView(optionRow("画质", listOf("HD" to "720p", "FHD" to "1080p", "UHD" to "4K"), s.videoQuality) {
             service?.updateSettings(s.copy(videoQuality = it))
         })
@@ -1348,12 +1434,12 @@ class MainActivity : ComponentActivity() {
         })
         settingsSheet.addView(space(UiToken.S2))
         settingsSheet.addView(space(UiToken.S3))
-        settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
+        settingsSheet.addView(text("点「返回相机」、面板外暗区或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
             setTextColor(UiToken.TEXT_LO)
             setPadding(0, 0, 0, 0)
             maxLines = 1
             isClickable = true
-            setOnClickListener { settingsScroll.visibility = View.GONE }
+            setOnClickListener { settingsBackdrop.visibility = View.GONE }
         })
     }
 
