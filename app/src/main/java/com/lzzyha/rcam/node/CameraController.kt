@@ -61,7 +61,24 @@ class CameraController(
     private val lifecycleOwner: LifecycleOwner,
     private val frameSink: (ByteArray) -> Unit,
     private val errorSink: (String) -> Unit,
-) {
+) : com.lzzyha.rcam.core.CameraSessionAccess {
+
+    // ---- debug probe access (see src/debug SatProbe); no production behaviour change ----
+    override fun cameraControl(): androidx.camera.core.CameraControl? = camera?.cameraControl
+    override fun cameraInfo(): CameraInfo? = camera?.cameraInfo
+    override fun sessionDescription(): String =
+        "lens=${lensLabel()} effectiveZoom=$effectiveZoom recording=$isRecording saving=$isSaving bound=${boundUseCases.size}"
+
+    /** Debug: suspend the automatic black-frame lens hopping so a 0.6x experiment is not disturbed. */
+    @Volatile
+    var darkSkipEnabled: Boolean = true
+
+    /** Debug: latest analysis-frame luma stats + selected result metadata, sampled in [analyze]. */
+    @Volatile
+    var debugFrameJson: String = "{}"
+
+    /** Debug: rebind the idle use cases (forces a fresh session when [force]). */
+    fun debugRebind(force: Boolean) = rebindAsync(force)
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rcam-camera").apply { isDaemon = true }
     }
@@ -602,6 +619,7 @@ class CameraController(
      * all black. Instead of leaving a black viewfinder, hop to the next lens once per lens.
      */
     private fun skipIfDark(nv21: ByteArray, ySize: Int, now: Long): Boolean {
+        if (!darkSkipEnabled) return false
         if (isRecording || isSaving) return false
         if (now - bindAt < 1200) return false
         // Below 1x the logical camera hands off to its ultra-wide lens; black frames there are
@@ -643,6 +661,7 @@ class CameraController(
             lastFrameAt = now
 
             val nv21 = toNv21(image)
+            sampleDebugFrame(image, nv21, now)
             if (skipIfDark(nv21, image.width * image.height, now)) return
             val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
             val raw = ByteArrayOutputStream(96 * 1024)
@@ -654,6 +673,58 @@ class CameraController(
             errorSink(lastError)
         } finally {
             image.close()
+        }
+    }
+
+    /**
+     * Cheap per-frame probe record: mean luma over a stride sample plus the zoom/SAT
+     * related result keys. Runs for every analyzed frame; costs one pass over ~1/257
+     * of the Y plane and a handful of metadata reads.
+     */
+    private fun sampleDebugFrame(image: ImageProxy, nv21: ByteArray, now: Long) {
+        runCatching {
+            val ySize = image.width * image.height
+            var sum = 0L
+            var samples = 0
+            var i = 0
+            while (i < ySize) {
+                sum += nv21[i].toInt() and 0xFF
+                samples++
+                i += 257
+            }
+            val avgY = if (samples > 0) (sum.toDouble() / samples) else -1.0
+            val info = image.imageInfo
+            // CameraX 1.3.4 hides the TotalCaptureResult behind an internal bridge; it can
+            // legitimately be null for synthetic frames, so every read stays optional.
+            val result: android.hardware.camera2.CaptureResult? = runCatching {
+                androidx.camera.core.impl.CameraCaptureResults
+                    .retrieveCameraCaptureResult(info)?.captureResult
+            }.getOrNull()
+            val zoomResult = runCatching {
+                result?.get(android.hardware.camera2.CaptureResult.CONTROL_ZOOM_RATIO)
+            }.getOrNull()
+            val crop = runCatching {
+                result?.get(android.hardware.camera2.CaptureResult.SCALER_CROP_REGION)
+            }.getOrNull()
+            val vendorReads = LinkedHashMap<String, Any?>()
+            if (result != null) {
+                for (name in DEBUG_RESULT_KEYS) {
+                    vendorReads[name] = runCatching {
+                        result.get(debugResultKey(name))
+                    }.getOrNull()?.let { debugValueString(it) }
+                }
+            }
+            debugFrameJson = com.lzzyha.rcam.core.Json.obj(
+                "at" to now,
+                "frameNumber" to runCatching { result?.frameNumber }.getOrNull(),
+                "timestamp" to info.timestamp,
+                "size" to "${image.width}x${image.height}",
+                "avgY" to avgY,
+                "zoomResult" to zoomResult,
+                "cropRegion" to (crop?.let { "${it.left},${it.top},${it.right},${it.bottom}" }),
+                "vendor" to vendorReads,
+                "effectiveZoom" to effectiveZoom,
+            )
         }
     }
 
@@ -784,5 +855,47 @@ class CameraController(
 
         /** Preference key holding the camera id that last produced a real picture. */
         private const val KEY_GOOD_LENS = "goodLens"
+
+        /** Vendor result keys sampled per analysis frame for the SAT probe. */
+        private val DEBUG_RESULT_KEYS = listOf(
+            "vivo.control.zoom_ratio",
+            "vivo.control.zoom_action",
+            "vivo.control.sat_fusionStatus",
+            "vivo.control.autozoom.state",
+            "vivo.control.fusion.sat.value",
+            "vivo.parameter.isSATMode",
+            "vivo.parameter.Hal_ZoomRatio",
+            "vivo.parameter.SAT_Result_ZoomRatio",
+            "vivo.parameter.masterSatRole",
+            "vivo.parameter.sat_usecase",
+            "vivo.feedback.MasterCameraId",
+            "vivo.feedback.fusion",
+            "vivo.feedback.satResultInfo",
+            "vivo.feedback.satFallbackRange",
+            "com.vivo.MultiCameraSATSelectSessionId",
+            "com.vivo.satCameraActiveRange",
+            "com.vivo.satMasterSelectRange",
+            "android.logicalMultiCamera.activePhysicalId",
+        )
+
+        private val debugKeyCache = java.util.concurrent.ConcurrentHashMap<String, android.hardware.camera2.CaptureResult.Key<Any>>()
+
+        @Suppress("UNCHECKED_CAST")
+        private fun debugResultKey(name: String): android.hardware.camera2.CaptureResult.Key<Any> =
+            debugKeyCache.getOrPut(name) {
+                // Type-erased key: CaptureResult.get() looks values up by name, the class
+                // token is only used for the generic cast which we immediately stringify.
+                android.hardware.camera2.CaptureResult.Key(name, Any::class.java) as android.hardware.camera2.CaptureResult.Key<Any>
+            }
+
+        private fun debugValueString(v: Any): String = when (v) {
+            is IntArray -> v.joinToString(",", "[", "]")
+            is FloatArray -> v.joinToString(",", "[", "]")
+            is ByteArray -> String(v, Charsets.US_ASCII).trim { it <= ' ' || it.code == 0 }
+            is android.graphics.Rect -> "${v.left},${v.top},${v.right},${v.bottom}"
+            is android.util.Size -> "${v.width}x${v.height}"
+            is android.util.Range<*> -> "[${v.lower},${v.upper}]"
+            else -> v.toString()
+        }
     }
 }

@@ -27,7 +27,10 @@ import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_APK = os.path.join(HERE, "..", "app", "build", "outputs", "apk", "debug", "app-debug.apk")
-DEFAULT_ADB = r"E:\03_Click_XUAN\toolchain\android-sdk\platform-tools\adb.exe"
+DEFAULT_ADB_CANDIDATES = [
+    r"D:\01_Doubao\RemoteCamera\_toolchain\android-sdk\platform-tools\adb.exe",  # CLICK-MB
+    r"E:\03_Click_XUAN\toolchain\android-sdk\platform-tools\adb.exe",  # SHCLZD000645L
+]
 COVER_DISPLAY = "1"
 COVER_SCREENSHOT_ID = "4630946993847360387"
 
@@ -36,8 +39,9 @@ CONFIRM_TEXTS = ("继续安装", "立即安装", "安装", "确定", "允许")
 
 
 def pick_adb() -> str:
-    if os.path.exists(DEFAULT_ADB):
-        return DEFAULT_ADB
+    for candidate in DEFAULT_ADB_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
     return "adb"
 
 

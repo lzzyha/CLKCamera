@@ -118,4 +118,17 @@ interface NodeBackend {
     fun startHotspot(): HotspotState
     fun stopHotspot(): HotspotState
     val appVersion: String
+
+    /** Debug-only SAT/0.6x probe; release builds keep the 404 stub. */
+    fun debugProbe(): DebugProbe = NoDebugProbe()
+}
+
+/**
+ * Lets the debug probe borrow the live CameraX session without touching production code.
+ * Implemented by CameraController; null means the camera is not bound yet.
+ */
+interface CameraSessionAccess {
+    fun cameraControl(): androidx.camera.core.CameraControl?
+    fun cameraInfo(): androidx.camera.core.CameraInfo?
+    fun sessionDescription(): String
 }

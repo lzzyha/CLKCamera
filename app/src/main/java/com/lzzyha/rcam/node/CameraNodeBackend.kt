@@ -84,6 +84,10 @@ class CameraNodeBackend(
 
     fun cameraState(): CameraController? = camera
 
+    /** Debug builds override this via [createDebugProbe]; release keeps the 404 stub. */
+    override fun debugProbe(): com.lzzyha.rcam.core.DebugProbe =
+        com.lzzyha.rcam.debug.DebugProbeFactory.create(context, this)
+
     override val appVersion: String = BuildConfig.VERSION_NAME
 
     override fun deviceInfo(): DeviceInfo {

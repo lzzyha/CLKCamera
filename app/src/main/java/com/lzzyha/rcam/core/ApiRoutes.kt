@@ -374,6 +374,32 @@ class ApiRoutes(
         router.get("/api/v1/hotspot") { req, _ ->
             authed(req) { HttpResponse.json(200, backend.hotspotState().toJson()) }
         }
+
+        registerDebug()
+    }
+
+    /**
+     * Debug-only 0.6x / SAT probe endpoints. In release builds [DebugProbe.available]
+     * is false and every route answers 404, so nothing here is reachable in production.
+     */
+    private fun registerDebug() {
+        val probe = backend.debugProbe()
+        fun gated(block: () -> String): HttpResponse =
+            if (!probe.available) HttpResponse.error(404, "not_found", "debug probe not available")
+            else runCatching { HttpResponse.json(200, block()) }
+                .getOrElse { HttpResponse.error(500, "probe_failed", it.message ?: it.javaClass.simpleName) }
+
+        router.get("/api/v1/debug/sat/info") { req, _ -> authed(req) { gated { probe.info() } } }
+        router.get("/api/v1/debug/sat/keys") { req, _ -> authed(req) { gated { probe.keys(req.param("filter")) } } }
+        router.get("/api/v1/debug/sat/attach") { req, _ -> authed(req) { gated { probe.attach() } } }
+        router.post("/api/v1/debug/sat/attach") { req, _ ->
+            authed(req) { gated { probe.attachSet(JsonParse.flatObject(req.bodyText())) } }
+        }
+        router.post("/api/v1/debug/sat/raw") { req, _ ->
+            authed(req) { gated { probe.rawRun(JsonParse.flatObject(req.bodyText())) } }
+        }
+        router.post("/api/v1/debug/sat/raw/close") { req, _ -> authed(req) { gated { probe.rawClose() } } }
+        router.get("/api/v1/debug/sat/raw/sample") { req, _ -> authed(req) { gated { probe.rawSample() } } }
     }
 
     private fun preview(request: HttpRequest): HttpResponse {
