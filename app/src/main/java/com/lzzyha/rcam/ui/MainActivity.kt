@@ -342,8 +342,8 @@ class MainActivity : ComponentActivity() {
         )
 
         // top bar: left = three status lamps (service / remote / web) with the
-        // ip:port line beneath them; right = torch/tune/gear keys. Lamps are
-        // colored when live and gray otherwise, replacing the old text chips.
+        // ip:port line beneath them — tapping this area opens the info/QR page
+        // (the old gear key was dropped); right = torch/tune keys, right-aligned.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -364,6 +364,9 @@ class MainActivity : ComponentActivity() {
         }
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            // The lamp area doubles as the info/QR entry (user request: drop the gear).
+            isClickable = true
+            setOnClickListener { showInfo(true) }
             val iconRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -378,7 +381,8 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(2) })
         }
-        top.addView(statusColumn, LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT))
+        // weight=1 pushes the torch/tune keys to the right edge (user request).
+        top.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
@@ -387,9 +391,10 @@ class MainActivity : ComponentActivity() {
             applyRipple(this)
             isClickable = true
         }
-        torchButton.addView(torchGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        val torchParams = LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
-            rightMargin = dp(4)   // tight 8px gaps at 2x; three buttons must fit 682
+        // 75% of the old 48dp buttons / 22dp icons (60% felt too small): 36dp / 16.5dp.
+        torchButton.addView(torchGlyph, FrameLayout.LayoutParams(dp(16.5f).toInt(), dp(16.5f).toInt(), Gravity.CENTER))
+        val torchParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            rightMargin = dp(3)   // gaps shrink with the buttons
         }
         top.addView(torchButton, torchParams)
 
@@ -401,26 +406,19 @@ class MainActivity : ComponentActivity() {
             applyRipple(this)
         }
         tuneButton.addView(
-            text("调校", 13f, true, Gravity.CENTER).apply {
+            text("调校", 10f, true, Gravity.CENTER).apply {
                 setTextColor(Color.WHITE)
                 includeFontPadding = false
                 setPadding(0, 0, 0, 0)
             },
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
-        top.addView(tuneButton, LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
-            rightMargin = dp(4)
+        top.addView(tuneButton, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            rightMargin = dp(3)
         })
 
-        val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.GEAR; tint = Color.WHITE }
-        val remoteButton = FrameLayout(this).apply {
-            background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
-            setOnClickListener { showInfo(true) }
-            isClickable = true
-            applyRipple(this)
-        }
-        remoteButton.addView(remoteGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        top.addView(remoteButton, LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)))
+        // Gear key removed: its only job was opening the info page, which the
+        // status-lamp area now does (user request).
         layer.addView(
             top,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
@@ -439,18 +437,18 @@ class MainActivity : ComponentActivity() {
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL,   // user: REC centered up top
         ).apply {
-            // Own row just below the top bar (ends ~y100), left-aligned so the
-            // right zoom corridor stays clear; bottom band starts ~y140.
+            // Own row just below the top bar (ends ~y100), centered between the
+            // lamps and the torch/tune keys; bottom band starts ~y140.
             topMargin = dp(52)
-            leftMargin = dp(10)
         }
         layer.addView(recBadge, badgeParams)
 
         // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
-        // on the right edge; bottom band = shutter (center, 60% size) with the swipeable
-        // mode strip (延时/视频/照片) as the bottom-most row; album stack bottom-left.
+        // on the right edge; bottom band = one centered group of swipeable mode strip
+        // (延时/视频/照片, 75% size) + gap + shutter (caption above the button); album
+        // stack floats mid-left, vertically centered.
         zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -496,13 +494,13 @@ class MainActivity : ComponentActivity() {
         })
         thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(44), dp(44)))
 
-        // Bottom band, two stacked rows: shutter (+caption) on top, the swipeable
-        // mode strip at the very bottom edge as its own full-width row. Album
-        // thumbnail floats bottom-left beside the strip; zoom pills stay right.
+        // Bottom band: one horizontal row = mode strip + gap + shutter column,
+        // the whole group centered at the bottom edge (user request). Album
+        // thumbnail floats mid-left; zoom pills stay on the right edge.
         val bottomPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(UiToken.S5), dp(UiToken.S2), dp(UiToken.S5), dp(2))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            setPadding(dp(UiToken.S5), dp(UiToken.S1), dp(UiToken.S5), dp(2))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
@@ -541,35 +539,36 @@ class MainActivity : ComponentActivity() {
             override fun onTouchEvent(ev: android.view.MotionEvent): Boolean = true
         }.apply {
             background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat()
+                cornerRadius = dp(18f)   // 75% of 24 (60% felt too small on-device)
                 setColor(UiToken.GLASS_HI)
                 setStroke(dp(1), UiToken.HAIRLINE)
             }
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         // Sliding selector: equal-width cells make the indicator position exact.
         // Added first so it draws beneath the labels; refreshModeStrip() animates it.
         modeIndicator = View(this).apply {
             background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
+                cornerRadius = dp(15f)        // 75% of 20
                 setColor(0x33FFC857)          // amber wash; selected label turns full amber
                 setStroke(dp(1), 0x66FFC857)
             }
         }
-        modeStrip.addView(modeIndicator, FrameLayout.LayoutParams(dp(80), dp(40), Gravity.START or Gravity.CENTER_VERTICAL))
+        modeStrip.addView(modeIndicator, FrameLayout.LayoutParams(dp(60), dp(30), Gravity.START or Gravity.CENTER_VERTICAL))
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
         for (i in modeLabels.indices) {
-            val tv = text(modeLabels[i], 13f, true, Gravity.CENTER).apply {
+            // 75% scale: cell 80x40 -> 60x30 design dp, label 13sp -> 10sp.
+            val tv = text(modeLabels[i], 10f, true, Gravity.CENTER).apply {
                 includeFontPadding = false
                 setPadding(0, 0, 0, 0)
                 isClickable = true
                 setOnClickListener { selectMode(modeValues[i]) }
             }
             modeViews.add(tv)
-            modeRow.addView(tv, LinearLayout.LayoutParams(dp(80), dp(40)))
+            modeRow.addView(tv, LinearLayout.LayoutParams(dp(60), dp(30)))
         }
         modeStrip.addView(modeRow, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -582,30 +581,32 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             applyRipple(this)
         }
-        // 60% of the previous 60dp glyph / 68dp button (user request).
-        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+        // Button height matches the strip: 30dp cell + 2*3dp padding = 36dp.
+        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
         shutterLabel = text("", 12f, false, Gravity.CENTER).apply {
             setTextColor(0xF2FFFFFF.toInt())
             letterSpacing = 0.1f
             setShadowLayer(6f, 0f, 1f, 0x99000000.toInt())
         }
+        // Caption ABOVE the button (user request); button bottom-aligned with the strip.
         val shutterColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(shutter, LinearLayout.LayoutParams(dp(41), dp(41)))
             addView(shutterLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(1) })
+            ).apply { bottomMargin = dp(1) })
+            addView(shutter, LinearLayout.LayoutParams(dp(36), dp(36)))
         }
-        bottomPanel.addView(shutterColumn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        // Mode strip: its own row pinned to the bottom edge of the band.
+        // Strip + gap + shutter as one centered group; both bottom-aligned so the
+        // shutter sits level with the strip and the caption floats above it.
         bottomPanel.addView(modeStrip, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { gravity = Gravity.BOTTOM })
+        bottomPanel.addView(shutterColumn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(2)
+            gravity = Gravity.BOTTOM
+            leftMargin = dp(12)   // visible gap between strip and shutter
         })
         layer.addView(
             bottomPanel,
@@ -614,22 +615,18 @@ class MainActivity : ComponentActivity() {
                 Gravity.BOTTOM,
             ),
         )
-        // Album stack floats bottom-left, left of the centered mode strip.
+        // Album stack floats mid-left, vertically centered on the panel (user request).
         layer.addView(
             thumbStack,
-            FrameLayout.LayoutParams(dp(56), dp(52), Gravity.START or Gravity.BOTTOM).apply {
+            FrameLayout.LayoutParams(dp(56), dp(52), Gravity.START or Gravity.CENTER_VERTICAL).apply {
                 leftMargin = dp(6)
-                bottomMargin = dp(2)
             },
         )
 
-        // Right edge: zoom pills stacked vertically. At 2x three 96px pills + gaps
-        // need ~300px, but the free corridor between the top bar (y120) and the
-        // bottom band (y311) is only ~190px. So the pills are compacted to 64px
-        // touch targets (still above the 48dp hard minimum at design scale) with a
-        // 48px visible circle, and the stack is centered inside the corridor via
-        // topMargin 62 design dp = 124px: 3*64 + 4*4 = 208px ends at y332, the last
-        // pill overlapping only the band's scrim edge, never the shutter.
+        // Right edge: zoom pills stacked vertically (0.6x / 1x only since the user
+        // dropped 2x). Two 64px pills + gaps = 136px fit easily in the corridor
+        // between the top bar and the bottom band; topMargin 62 design dp keeps the
+        // stack centered, ending above the bottom band.
         val zoomPanel = FrameLayout(this).apply {
             setPadding(dp(UiToken.S2), 0, dp(UiToken.S3), 0)
             addView(zoomRow, FrameLayout.LayoutParams(
@@ -659,19 +656,18 @@ class MainActivity : ComponentActivity() {
     private var zoomTargetsKey: String = ""
 
     /**
-     * Zoom steps mirror the stock camera: 0.6x / 1x / 2x. Digital zoom beyond 2x only
-     * crops pixels, so no higher pill is offered. Each pill is a 48dp touch target
-     * (Android hard minimum) with >= 8dp gaps; the visible circle is smaller.
+     * Zoom steps: 0.6x / 1x only (user dropped the 2x pill — digital zoom past 1x
+     * just crops pixels on this sensor). Each pill is a compact touch target with
+     * >= 4dp gaps; the visible circle is smaller.
      */
     private fun refreshZoomChips() {
         val service = CameraServerService.current ?: return
         val range = service.zoomRange() ?: return
-        val (min, max) = range
+        val (min, _) = range
         val targets = ArrayList<Float>()
         // Sub-1x step only when the camera really offers one (whitelisted package identity).
         if (min < 0.95f) targets.add(kotlin.math.round(min * 10f) / 10f)
         targets.add(1f)
-        if (max >= 1.9f) targets.add(2f)
         val key = targets.joinToString(",")
         if (key != zoomTargetsKey || zoomRow.childCount == 0) {
             zoomTargetsKey = key
@@ -684,6 +680,10 @@ class MainActivity : ComponentActivity() {
                 val label = text(formatZoom(value), 12f, true, Gravity.CENTER).apply {
                     setPadding(0, 0, 0, 0)
                     includeFontPadding = false
+                    // "0.6x" is wider than the 24dp label box; without this it wraps
+                    // into two lines ("0.6" / "x"). One line, no wrap.
+                    maxLines = 1
+                    setSingleLine(true)
                 }
                 val chip = FrameLayout(this).apply {
                     isClickable = true
@@ -692,7 +692,9 @@ class MainActivity : ComponentActivity() {
                         postDelayed({ refreshZoomChips() }, 120)
                     }
                     applyRipple(this)
-                    addView(label, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+                    // 28dp square: wide enough for "0.6x" (~45px < 56px) and square so
+                    // the oval background stays a circle; the 32dp chip bounds it.
+                    addView(label, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
                 }
                 // id = zoom value; tag is used below as the highlight-state cache.
                 chip.id = (value * 1000f).toInt()
@@ -745,12 +747,13 @@ class MainActivity : ComponentActivity() {
             modeViews[i].setTextColor(if (selected) UiToken.ACCENT else UiToken.TEXT_LO)
             modeViews[i].alpha = if (locked && !selected) 0.35f else 1f
         }
-        // Slide the indicator to the selected cell (equal-width cells: 80dp each,
-        // strip padding 4dp). Post so the first layout pass has measured the strip.
+        // Slide the indicator to the selected cell (equal-width cells: 60dp each
+        // at the 75% scale, strip padding 3dp). Post so the first layout pass
+        // has measured the strip.
         if (::modeIndicator.isInitialized) {
             modeStrip.post {
-                val cell = dp(80)
-                val target = (dp(4) + selectedIdx * cell).toFloat()
+                val cell = dp(60)
+                val target = (dp(3) + selectedIdx * cell).toFloat()
                 if (modeIndicator.width == 0) {
                     modeIndicator.translationX = target   // first layout: no animation from 0
                 } else {
@@ -1246,7 +1249,23 @@ class MainActivity : ComponentActivity() {
     private fun intervalRunning(): Boolean = CameraServerService.current?.intervalActive() == true
 
     private fun buildInfoLayer(): View {
-        val scroll = ScrollView(this)
+        // Modal card over the viewfinder (like the tune sheet): the old full-screen
+        // info page had broken touch mapping on the cover display and BACK killed the
+        // activity. Here the backdrop closes it, so no BACK handling is needed.
+        val backdrop = FrameLayout(this).apply {
+            setBackgroundColor(0xB3000000.toInt())
+            isClickable = true   // eat taps so they never reach the viewfinder
+            setOnClickListener { showInfo(false) }
+        }
+        val scroll = ScrollView(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0xF21B1226.toInt())
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+            elevation = dp(6).toFloat()   // above the camera chrome (same fix as the tune sheet)
+            isSaveEnabled = false
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(24))
@@ -1263,21 +1282,34 @@ class MainActivity : ComponentActivity() {
         box.addView(text("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}", 12f, false, Gravity.START))
         box.addView(space(10))
 
+        // Two QR tiles side by side (user request): pair on the left, Wi-Fi on the
+        // right when the hotspot is up. 120 design dp = 240px each, two fit the 682
+        // panel with room to spare; captions sit under their own tile.
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
-        qrPair = qrTile(160)
-        row.addView(qrPair, LinearLayout.LayoutParams(dp(160), dp(160)))
+        qrPair = qrTile(120)
+        row.addView(qrPair, LinearLayout.LayoutParams(dp(120), dp(120)))
+        qrWifi = qrTile(120).apply { visibility = View.GONE }
+        row.addView(qrWifi, LinearLayout.LayoutParams(dp(120), dp(120)).apply { leftMargin = dp(16) })
         box.addView(row)
-        box.addView(text("扫这个二维码绑定小程序（CLK相机）", 12f, false, Gravity.CENTER))
-
-        box.addView(space(8))
-        qrWifi = qrTile(160).apply { visibility = View.GONE }
-        val wifiParams = LinearLayout.LayoutParams(dp(160), dp(160)).apply { gravity = Gravity.CENTER_HORIZONTAL }
-        box.addView(qrWifi, wifiParams)
-        wifiCaption = text("", 12f, false, Gravity.CENTER).apply { visibility = View.GONE }
-        box.addView(wifiCaption)
+        // One caption line under the row: pair always, Wi-Fi when the hotspot is up.
+        val captionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        captionRow.addView(text("扫码绑定小程序", 12f, false, Gravity.CENTER).apply {
+            maxLines = 1
+        }, LinearLayout.LayoutParams(dp(120), LinearLayout.LayoutParams.WRAP_CONTENT))
+        wifiCaption = text("", 12f, false, Gravity.CENTER).apply {
+            visibility = View.GONE
+            maxLines = 1
+        }
+        captionRow.addView(wifiCaption, LinearLayout.LayoutParams(dp(120), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(16)
+        })
+        box.addView(captionRow)
 
         box.addView(space(10))
 
@@ -1328,7 +1360,11 @@ class MainActivity : ComponentActivity() {
             false,
             Gravity.START,
         ))
-        return scroll
+        backdrop.addView(
+            scroll,
+            FrameLayout.LayoutParams(dp(330), dp(195), Gravity.CENTER),
+        )
+        return backdrop
     }
 
     // ---------------------------------------------------------------- state
@@ -1503,7 +1539,7 @@ class MainActivity : ComponentActivity() {
         } else {
             qrWifi.visibility = View.VISIBLE
             wifiCaption.visibility = View.VISIBLE
-            wifiCaption.text = "iOS 相机扫这个直接连热点 ${NodeState.ssid.value}"
+            wifiCaption.text = "扫码连热点"
             setQr(qrWifi, wifi, lastWifiPayload) { lastWifiPayload = it }
         }
     }
@@ -1781,8 +1817,10 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- helpers
 
     private fun showInfo(show: Boolean) {
+        // Modal overlay: the viewfinder stays visible underneath (and keeps running);
+        // tapping the dark backdrop or 返回相机 closes it.
         infoLayer.visibility = if (show) View.VISIBLE else View.GONE
-        cameraLayer.visibility = if (show) View.GONE else View.VISIBLE
+        if (show) (infoLayer as? FrameLayout)?.getChildAt(0)?.let { (it as? ScrollView)?.scrollTo(0, 0) }
     }
 
     private fun ensurePermissionsAndStart() {
