@@ -677,7 +677,7 @@ class MainActivity : ComponentActivity() {
         // Battery readout pinned bottom-left (user request): cell icon + percent.
         // Green > 20%, amber 10–20%, red below; refreshed by the 3s ticker.
         batteryIcon = GlyphView(this).apply { kind = GlyphView.Kind.BATTERY }
-        batteryText = text("", 11f, true, Gravity.START).apply {
+        batteryText = text("", 10f, true, Gravity.START).apply {
             setTextColor(0xF2FFFFFF.toInt())
             setPadding(0, 0, 0, 0)
             includeFontPadding = false
@@ -686,17 +686,19 @@ class MainActivity : ComponentActivity() {
         val batteryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(batteryIcon, LinearLayout.LayoutParams(dp(20), dp(14)))
+            addView(batteryIcon, LinearLayout.LayoutParams(dp(18), dp(13)))
             addView(batteryText, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(3) })
+            ).apply { leftMargin = dp(2) })
         }
+        // Hugs the left edge (user: percent overlapped the strip); compact icon/text
+        // keep the whole row clear of the centered strip group.
         layer.addView(
             batteryRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.BOTTOM,
-            ).apply { leftMargin = dp(10); bottomMargin = dp(6) },
+            ).apply { leftMargin = dp(3); bottomMargin = dp(6) },
         )
         // Vertical center must match the mode strip's centerline (user request).
         // The strip bottom sits at band paddingBottom(2) + strip bottomMargin(0);
@@ -724,11 +726,12 @@ class MainActivity : ComponentActivity() {
             val bm = getSystemService(android.os.BatteryManager::class.java)
             bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
         }.getOrDefault(-1)
+        // White per user taste (green looked off); red only at <=10% as a low-battery
+        // warning, gray when the reading is unavailable.
         val color = when {
             pct < 0 -> 0xFF7E7391.toInt()
             pct <= 10 -> 0xFFE53935.toInt()
-            pct <= 20 -> UiToken.ACCENT
-            else -> 0xFF34D07A.toInt()
+            else -> 0xF2FFFFFF.toInt()
         }
         batteryIcon.tint = color
         batteryIcon.level = if (pct in 0..100) pct / 100f else -1f
