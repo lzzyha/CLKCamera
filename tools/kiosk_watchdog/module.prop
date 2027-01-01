@@ -1,0 +1,6 @@
+id=clkcam_kiosk
+name=CLKCamera Kiosk Watchdog
+version=v1
+versionCode=1
+author=CLKCamera
+description=Root watchdog that applies the camera kiosk HOME role from /data/local/tmp/rcam_kiosk_req and re-asserts it against vivo launcher re-grabbing. Reversible via the app exit button.

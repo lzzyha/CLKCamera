@@ -48,6 +48,10 @@ class Prefs(context: Context) : KeyValueStore {
     fun levelOn(): Boolean = sp.getBoolean("ui.level", false)
     fun setLevelOn(on: Boolean) { sp.edit().putBoolean("ui.level", on).apply() }
 
+    /** Action-cam kiosk: app is the default HOME; boot lands in the viewfinder. */
+    fun kioskOn(): Boolean = sp.getBoolean("ui.kiosk", false)
+    fun setKioskOn(on: Boolean) { sp.edit().putBoolean("ui.kiosk", on).apply() }
+
     fun serverPort(): Int = sp.getInt("settings.port", 8765)
 
     fun autoHotspot(): Boolean = sp.getBoolean("settings.autoHotspot", true)

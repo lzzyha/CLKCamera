@@ -123,6 +123,23 @@ class MainActivity : ComponentActivity() {
         observeState()
         watchPhotoTick()
         maybeAskBatteryExemption()
+        applyKioskChrome()
+    }
+
+    /**
+     * Action-cam kiosk: when the app is the preferred HOME, hide system bars for a
+     * full-screen viewfinder (swipe from an edge still reveals them transiently).
+     */
+    private fun applyKioskChrome() {
+        if (!prefs.kioskOn()) return
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
     override fun onStart() {
@@ -1041,6 +1058,9 @@ class MainActivity : ComponentActivity() {
         })
         box.addView(settingsButton("允许开机自启（悬浮窗权限）") { requestOverlayPermission() })
         box.addView(settingsButton("允许后台常驻（忽略电池优化）") { requestBatteryExemption() })
+        box.addView(settingsButton("打开系统设置") { openSystemSettings() })
+        box.addView(settingsButton("运动相机模式（开机直达取景器）") { requestKioskHome() })
+        box.addView(settingsButton("退出运动相机模式（恢复系统桌面）") { exitKioskHome() })
         box.addView(space(10))
         errorView = text("", 12f, false, Gravity.CENTER).apply { setTextColor(0xFFE53935.toInt()) }
         box.addView(errorView)
@@ -1488,6 +1508,59 @@ class MainActivity : ComponentActivity() {
      * Android 14+ 不允许后台启动相机前台服务，唯一对普通应用可用的豁免是
      * 「显示在其他应用上层」。给了它，开机后就能无人值守自动恢复。
      */
+    /** Jump to the system Settings app on whichever display this activity lives on. */
+    private fun openSystemSettings() {
+        val intent = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opts = android.app.ActivityOptions.makeBasic()
+        @Suppress("DEPRECATION")
+        opts.launchDisplayId = display?.displayId ?: 0
+        runCatching { startActivity(intent, opts.toBundle()) }
+            .onFailure { runCatching { startActivity(intent) }.onFailure { toast("无法打开系统设置") } }
+    }
+
+    /**
+     * Offer ourselves as the default HOME (kiosk). The system chooser is the
+     * consent UI: picking "always" makes boot land in the viewfinder and the
+     * HOME key return to it, while Settings stays reachable from this page.
+     */
+    /**
+     * Kiosk control is delegated to a root watchdog (KernelSU module service.sh).
+     * The app itself usually has NO su grant, so instead of running privileged
+     * commands here we drop a world-readable request file; the watchdog polls it
+     * and applies the HOME role / launcher-disable changes as root. This also
+     * lets the watchdog continuously re-assert kiosk against vivo's launcher
+     * re-grabbing the cover screen on every HOME key.
+     */
+    private fun writeKioskRequest(on: Boolean) {
+        runCatching {
+            val f = java.io.File("/data/local/tmp/rcam_kiosk_req")
+            f.writeText(if (on) "on" else "off")
+            f.setReadable(true, false)
+            f.setWritable(true, false)
+        }
+    }
+
+    private fun requestKioskHome() {
+        prefs.setKioskOn(true)
+        applyKioskChrome()
+        writeKioskRequest(true)
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = packageManager.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        if (resolved?.activityInfo?.packageName == packageName) {
+            toast("已是默认桌面：开机将直接进入取景器")
+            return
+        }
+        toast("正在开启运动相机模式…（约 2 秒生效）")
+    }
+
+    private fun exitKioskHome() {
+        prefs.setKioskOn(false)
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        writeKioskRequest(false)
+        toast("正在恢复系统桌面…（约 2 秒生效）")
+    }
+
     private fun requestOverlayPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         if (Settings.canDrawOverlays(this)) {
