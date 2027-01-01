@@ -247,65 +247,122 @@ class CameraController(
     fun lensCount(): Int = runCatching { provider?.availableCameraInfos?.size ?: 0 }.getOrDefault(0)
 
     /**
-     * Supported zoom range, floored at 1x on this unit.
+     * Supported zoom range, including the 0.6x ultra-wide step.
      *
-     * The X Flip's ultra-wide (physical id 3, f=2.28) is healthy: the stock vivo camera shows a
-     * real 0.6x picture. But every third-party client gets all-black frames from it. Verified with
-     * raw Camera2 on logical camera "1": avgY 107 at 1x, 0 at 0.6x — mid-session switch, zoom set in
-     * session parameters, vendor tag `vivo.control.zoom_ratio` alone or together with
-     * `CONTROL_ZOOM_RATIO`, and even a clone of the stock camera's whole 119-key request (scene mode,
-     * streamsUsage, crop region, JPEG stream included) all stay black. The block is per client inside
-     * the vivo camera stack, not in our request, so 0.6x is not offered. [setVendorZoom] is kept for
-     * the day that restriction is lifted.
+     * The X Flip's vivo HAL gates the ultra-wide (physical id 3) on the caller's *package name*:
+     * under `com.lzzyha.rcam` every sub-1x frame is painted black (Y=0, UV=128) while the metadata
+     * still reports activePhysicalId=3; under a whitelisted identity (`com.vivo.camera2pd`,
+     * appType=17) the very same standard `CONTROL_ZOOM_RATIO=0.6` request yields a real picture
+     * (avgY≈133, verified 2027-01-01, see docs/交接-超广角物理流封锁定位-2027-01-01.md).
+     * So the floor follows the camera's reported minZoomRatio — no extra clamp. On a non-whitelisted
+     * identity 0.6x will still be black; that is a HAL policy, not something the request can fix.
      */
     fun zoomRange(): Pair<Float, Float> = runCatching {
         val state = camera?.cameraInfo?.zoomState?.value ?: return@runCatching 1f to 1f
-        maxOf(state.minZoomRatio, MIN_USABLE_ZOOM) to state.maxZoomRatio
+        state.minZoomRatio to state.maxZoomRatio
     }.getOrDefault(1f to 1f)
 
     /** Effective zoom, including the vendor-driven ultra-wide step that CameraX cannot report. */
     @Volatile
     private var effectiveZoom: Float = 1f
 
-    fun currentZoom(): Float = effectiveZoom
+    override fun currentZoom(): Float = effectiveZoom
 
     /** System clock of the last zoom change; the stream can stay black briefly while the lens hands off. */
     @Volatile
     private var zoomChangedAt: Long = 0L
 
-    private val vendorZoomKey = android.hardware.camera2.CaptureRequest.Key<Float>(
-        "vivo.control.zoom_ratio", Float::class.javaObjectType,
-    )
-
-    /** Push a zoom value into the vivo HAL's own zoom pipeline (applies to every bound use case). */
-    private fun setVendorZoom(value: Float): Boolean {
-        val control = camera?.cameraControl ?: return false
-        return runCatching {
-            val options = androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(vendorZoomKey, value)
-                .build()
-            androidx.camera.camera2.interop.Camera2CameraControl.from(control)
-                .setCaptureRequestOptions(options)
-            true
-        }.getOrElse {
-            android.util.Log.w("RCam-Camera", "vendor zoom $value failed: $it")
-            false
-        }
-    }
-
-    fun setZoom(ratio: Float): Boolean = runCatching {
+    override fun setZoom(ratio: Float): Boolean = runCatching {
         val range = zoomRange()
         val target = ratio.coerceIn(range.first, range.second)
         zoomChangedAt = SystemClock.elapsedRealtime()
         val control = camera?.cameraControl ?: return@runCatching false
-        if (target < 0.95f && setVendorZoom(target)) {
-            // Ultra-wide: leave CameraX at 1x, the vivo HAL does the lens switch itself.
-            control.setZoomRatio(1f)
-        } else {
-            setVendorZoom(1f)
-            control.setZoomRatio(target.coerceAtLeast(1f))
-        }
+        // Plain CameraX zoom for the whole range, 0.6x included: this maps to the standard
+        // CONTROL_ZOOM_RATIO request, the exact path verified to produce a real ultra-wide
+        // picture under the whitelisted identity. The old vendor-key detour never worked —
+        // `vivo.control.zoom_ratio` is not in this HAL's available request keys.
+        control.setZoomRatio(target)
         effectiveZoom = target
+        true
+    }.getOrDefault(false)
+
+    // ---------------------------------------------------------------- focus / exposure / WB
+    //
+    // Tap-to-focus is standard CameraX FocusMeteringAction (AF+AE+AWB regions). The HAL on
+    // this device exposes maxRegionsAe/Af/Awb >= 1 and awbAvailableModes incl. AUTO, so all
+    // three flags are safe; on hardware without a region budget the action degrades to
+    // whatever flags the device supports.
+
+    /** True while a long-press AE/AF lock is held; a plain tap releases it. */
+    @Volatile
+    var focusLocked: Boolean = false
+        private set
+
+    /**
+     * Tap-to-focus + metering on a [MeteringPoint] built by the UI from
+     * `PreviewView.meteringPointFactory` (view-local pixels, crop/rotation aware).
+     * [lock] = long press: disables auto-cancel so AE/AF stay where the user pointed.
+     */
+    fun focusAtPoint(point: androidx.camera.core.MeteringPoint, lock: Boolean): Boolean = runCatching {
+        val control = camera?.cameraControl ?: return@runCatching false
+        val builder = androidx.camera.core.FocusMeteringAction.Builder(
+            point,
+            androidx.camera.core.FocusMeteringAction.FLAG_AF or
+                androidx.camera.core.FocusMeteringAction.FLAG_AE or
+                androidx.camera.core.FocusMeteringAction.FLAG_AWB,
+        )
+        if (lock) builder.disableAutoCancel() else builder.setAutoCancelDuration(4, TimeUnit.SECONDS)
+        control.cancelFocusAndMetering()
+        control.startFocusAndMetering(builder.build())
+        focusLocked = lock
+        true
+    }.getOrDefault(false)
+
+    /** Headless fallback (web/BLE): focus at normalized coordinates via the preview surface. */
+    fun focusAt(x: Float, y: Float, lock: Boolean, viewW: Int, viewH: Int): Boolean = runCatching {
+        val p = preview ?: return@runCatching false
+        val vw = if (viewW > 0) viewW else (p.resolutionInfo?.resolution?.width ?: 1)
+        val vh = if (viewH > 0) viewH else (p.resolutionInfo?.resolution?.height ?: 1)
+        val factory = androidx.camera.core.SurfaceOrientedMeteringPointFactory(
+            vw.toFloat(), vh.toFloat(), p,
+        )
+        focusAtPoint(factory.createPoint(x.coerceIn(0f, 1f) * vw, y.coerceIn(0f, 1f) * vh), lock)
+    }.getOrDefault(false)
+
+    /** Releases any AE/AF lock and returns to continuous auto. */
+    fun cancelFocus(): Boolean = runCatching {
+        val control = camera?.cameraControl ?: return@runCatching false
+        control.cancelFocusAndMetering()
+        focusLocked = false
+        true
+    }.getOrDefault(false)
+
+    /** EV range in stops, e.g. (-2f, 2f); (0,0) when the HAL offers no compensation. */
+    fun evRange(): Pair<Float, Float> = runCatching {
+        val info = camera?.cameraInfo ?: return@runCatching 0f to 0f
+        val state = info.exposureState
+        if (!state.isExposureCompensationSupported) return@runCatching 0f to 0f
+        val step = state.exposureCompensationStep.toFloat()
+        state.exposureCompensationRange.lower * step to state.exposureCompensationRange.upper * step
+    }.getOrDefault(0f to 0f)
+
+    /** Current EV offset in stops. */
+    fun currentEv(): Float = runCatching {
+        val state = camera?.cameraInfo?.exposureState ?: return@runCatching 0f
+        state.exposureCompensationIndex * state.exposureCompensationStep.toFloat()
+    }.getOrDefault(0f)
+
+    /** Sets exposure compensation in EV stops; snaps to the nearest HAL step. */
+    fun setEv(ev: Float): Boolean = runCatching {
+        val control = camera?.cameraControl ?: return@runCatching false
+        val info = camera?.cameraInfo ?: return@runCatching false
+        val state = info.exposureState
+        if (!state.isExposureCompensationSupported) return@runCatching false
+        val step = state.exposureCompensationStep.toFloat()
+        if (step <= 0f) return@runCatching false
+        val index = Math.round(ev / step)
+            .coerceIn(state.exposureCompensationRange.lower, state.exposureCompensationRange.upper)
+        control.setExposureCompensationIndex(index)
         true
     }.getOrDefault(false)
 
@@ -403,13 +460,37 @@ class CameraController(
     fun startRecording(target: File) = onCamera {
         if (isRecording) throw IllegalStateException("already recording")
         val cameraProvider = openProvider()
+        // Capability honesty: the ultra-wide logical lens (cam1) tops out at FHD in
+        // CameraX's encoder-backed quality list; never pretend UHD was recorded.
+        val supported = camera?.cameraInfo?.let { QualitySelector.getSupportedQualities(it) } ?: emptyList()
+        var requested = qualityOf(settings.videoQuality)
+        if (supported.isNotEmpty() && requested !in supported) {
+            requested = when {
+                Quality.UHD in supported -> Quality.UHD
+                Quality.FHD in supported -> Quality.FHD
+                Quality.HD in supported -> Quality.HD
+                else -> Quality.SD
+            }
+            com.lzzyha.rcam.node.NodeState.notice.value =
+                "当前镜头最高 ${qualityLabel(requested)}，已按上限录制"
+        }
         val recorder = Recorder.Builder()
             .setQualitySelector(
-                QualitySelector.from(qualityOf(settings.videoQuality), FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
+                QualitySelector.from(requested, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
             )
             .setExecutor(videoExecutor)
             .build()
-        val video = VideoCapture.withOutput(recorder)
+        val videoBuilder = VideoCapture.Builder(recorder)
+        // The HAL's standard fps table tops out at 30 on both logical lenses; a fixed
+        // [60,60] request fails stream negotiation and silently drops the quality to
+        // HD. Ask for a flexible [30,60] range instead: the HAL picks its best standard
+        // range (30) and the negotiated quality is preserved.
+        runCatching {
+            videoBuilder.setTargetFrameRate(
+                android.util.Range(30, settings.videoFps.coerceAtLeast(30)),
+            )
+        }
+        val video = videoBuilder.build()
         video.targetRotation = captureRotation()
         android.util.Log.i("RCam-Camera", "record targetRotation=${video.targetRotation}, sensor=${orientation.sensorDegrees}")
 
@@ -538,8 +619,8 @@ class CameraController(
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setJpegQuality(settings.photoQuality)
             // Cap stills at the ultra-wide's native maximum (4032x3024). The logical camera also
-            // offers 4096x3072 (main sensor only); with a 4096-wide JPEG stream bound, zooming
-            // below 1x to the ultra-wide on this HAL yields black frames for the whole session.
+            // offers 4096x3072 (main sensor only); a 4096-wide JPEG stream cannot be served by
+            // the ultra-wide when zoomed below 1x, so keep the still stream within its reach.
             .setResolutionSelector(
                 ResolutionSelector.Builder()
                     .setResolutionStrategy(
@@ -606,13 +687,55 @@ class CameraController(
         val added = if (force) uses else uses.filter { new -> boundUseCases.none { it === new } }
         if (added.isNotEmpty()) {
             camera = provider.bindToLifecycle(lifecycleOwner, selector(provider), *added.toTypedArray())
-            // A fresh Camera object loses the vendor capture-request options; re-apply the ultra-wide step.
-            if (effectiveZoom < 0.95f) setVendorZoom(effectiveZoom)
+            // A fresh Camera object resets to 1x; re-apply the current zoom (0.6x included).
+            if (kotlin.math.abs(effectiveZoom - 1f) > 0.01f) {
+                runCatching { camera?.cameraControl?.setZoomRatio(effectiveZoom) }
+            }
         }
+        applySceneControls()
         boundUseCases.clear()
         boundUseCases.addAll(uses)
         bindAt = SystemClock.elapsedRealtime()
     }
+
+    /**
+     * EIS + white balance via Camera2 interop. The HAL exposes videoStabilizationMode and
+     * awbMode on every lens; CameraX has no public API for either, so set them on the
+     * session's repeating request. Re-applied after every bind because a fresh Camera
+     * resets vendor state.
+     */
+    @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+    private fun applySceneControls() {
+        val cam = camera ?: return
+        runCatching {
+            val control = androidx.camera.camera2.interop.Camera2CameraControl.from(cam.cameraControl)
+            val builder = androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
+            builder.setCaptureRequestOption(
+                android.hardware.camera2.CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (settings.stabilization) {
+                    android.hardware.camera2.CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                } else {
+                    android.hardware.camera2.CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                },
+            )
+            builder.setCaptureRequestOption(
+                android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE,
+                awbModeOf(settings.whiteBalance),
+            )
+            control.setCaptureRequestOptions(builder.build())
+        }
+    }
+
+    private fun awbModeOf(name: String): Int = when (name.uppercase()) {
+        "DAYLIGHT" -> android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+        "CLOUDY" -> android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+        "INCANDESCENT" -> android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+        "FLUORESCENT" -> android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+        else -> android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_AUTO
+    }
+
+    /** Live-update EIS/WB without a rebind (settings changed while the session is up). */
+    fun refreshSceneControls() = onCamera { applySceneControls() }
 
     /**
      * A dead, covered or display-locked sensor still opens and streams frames — they are just
@@ -797,6 +920,13 @@ class CameraController(
         else -> Quality.FHD
     }
 
+    private fun qualityLabel(q: Quality): String = when (q) {
+        Quality.UHD -> "4K"
+        Quality.FHD -> "1080p"
+        Quality.HD -> "720p"
+        else -> "480p"
+    }
+
     private fun <T> onCamera(block: () -> T): T {
         val future = cameraExecutor.submit(Callable { block() })
         return try {
@@ -849,9 +979,6 @@ class CameraController(
         private const val ULTRAWIDE_MAX_WIDTH = 4032
         private const val ULTRAWIDE_MAX_HEIGHT = 3024
 
-        /** Smallest zoom step offered. 0.6x is hidden: the vivo HAL hands third-party clients black
-         *  ultra-wide frames (the stock camera gets a picture with the very same request). */
-        private const val MIN_USABLE_ZOOM = 1f
 
         /** Preference key holding the camera id that last produced a real picture. */
         private const val KEY_GOOD_LENS = "goodLens"

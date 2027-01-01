@@ -62,6 +62,12 @@ class CameraServerService : LifecycleService() {
 
     fun takePhoto(): MediaEntry? = runCatching { backend?.capturePhoto() }.getOrNull()
 
+    fun settings(): com.lzzyha.rcam.core.NodeSettings? = runCatching { backend?.settings() }.getOrNull()
+
+    fun updateSettings(settings: com.lzzyha.rcam.core.NodeSettings) {
+        runCatching { backend?.updateSettings(settings) }
+    }
+
     fun toggleRecording(): Boolean {
         val node = backend ?: return false
         return runCatching {
@@ -97,6 +103,27 @@ class CameraServerService : LifecycleService() {
 
     fun setZoom(ratio: Float): Boolean =
         runCatching { backend?.cameraState()?.setZoom(ratio) == true }.getOrDefault(false)
+
+    fun focusAt(x: Float, y: Float, lock: Boolean, viewW: Int = 0, viewH: Int = 0): Boolean =
+        runCatching { backend?.cameraState()?.focusAt(x, y, lock, viewW, viewH) == true }.getOrDefault(false)
+
+    /** UI path: the activity builds the point from PreviewView's own factory. */
+    fun focusAtPoint(point: androidx.camera.core.MeteringPoint, lock: Boolean): Boolean =
+        runCatching { backend?.cameraState()?.focusAtPoint(point, lock) == true }.getOrDefault(false)
+
+    fun cancelFocus(): Boolean =
+        runCatching { backend?.cameraState()?.cancelFocus() == true }.getOrDefault(false)
+
+    fun focusLocked(): Boolean =
+        runCatching { backend?.cameraState()?.focusLocked == true }.getOrDefault(false)
+
+    fun evRange(): Pair<Float, Float> =
+        runCatching { backend?.cameraState()?.evRange() }.getOrNull() ?: (0f to 0f)
+
+    fun currentEv(): Float = runCatching { backend?.cameraState()?.currentEv() ?: 0f }.getOrDefault(0f)
+
+    fun setEv(ev: Float): Boolean =
+        runCatching { backend?.cameraState()?.setEv(ev) == true }.getOrDefault(false)
 
     override fun onCreate() {
         super.onCreate()

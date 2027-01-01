@@ -67,6 +67,26 @@ class MainActivity : ComponentActivity() {
     private var lastPhotoTick = 0
     private lateinit var zoomRow: LinearLayout
 
+    // tap-to-focus / exposure overlay (control layer, glass only here — never on the preview)
+    private lateinit var focusRing: FocusRingView
+    private lateinit var evPanel: LinearLayout
+    private lateinit var evSlider: android.widget.SeekBar
+    private lateinit var evValue: TextView
+    private var evHideRunnable: Runnable? = null
+    private var focusHideRunnable: Runnable? = null
+
+    // action-cam aids: grid, spirit level, quick-settings sheet, interval shooting
+    private lateinit var gridView: GridView
+    private lateinit var levelView: LevelView
+    private lateinit var settingsSheet: LinearLayout
+    private lateinit var intervalBadge: TextView
+    private var sensorManager: android.hardware.SensorManager? = null
+    private var accel: android.hardware.Sensor? = null
+    private var gravityVec = FloatArray(3)
+    private var sensorListener: android.hardware.SensorEventListener? = null
+    private var intervalJob: kotlinx.coroutines.Job? = null
+    private var intervalCount = 0
+
     private lateinit var addressView: TextView
     private lateinit var remoteChip: TextView
     private lateinit var webChip: TextView
@@ -124,6 +144,10 @@ class MainActivity : ComponentActivity() {
             attachPreview()
         }
         maybeAskGallery()
+        if (prefs.levelOn()) startLevelSensor()
+        // Resume interval shooting if it was configured on (survives activity restarts).
+        val interval = prefs.loadSettings().intervalSec
+        if (interval > 0 && intervalJob == null) startInterval(interval)
     }
 
     /** One-time ask so the web album can list every photo on the phone, not just our shots. */
@@ -145,6 +169,7 @@ class MainActivity : ComponentActivity() {
             CameraServerService.current?.detachPreview()
             previewAttached = false
         }
+        stopLevelSensor()
     }
 
     // ---------------------------------------------------------------- layout
@@ -197,14 +222,74 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
 
+        // Tap = focus + metering here; long-press = AE/AF lock. The ring and the EV
+        // slider are control-layer glass; the preview itself stays flat.
+        focusRing = FocusRingView(this).apply {
+            visibility = View.INVISIBLE   // laid out from the start; GONE would skip measure
+            isClickable = false
+        }
+        layer.addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
+        buildEvPanel()
+        layer.addView(
+            evPanel,
+            FrameLayout.LayoutParams(dp(240), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+        installFocusTouch(layer)
+
+        // Composition grid + spirit level: content-layer aids, hairline only, no glass.
+        gridView = GridView(this).apply {
+            visibility = if (prefs.gridOn()) View.VISIBLE else View.GONE
+            isClickable = false
+        }
+        layer.addView(
+            gridView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        levelView = LevelView(this).apply {
+            visibility = if (prefs.levelOn()) View.VISIBLE else View.GONE
+            isClickable = false
+        }
+        layer.addView(
+            levelView,
+            FrameLayout.LayoutParams(dp(160), dp(40), Gravity.CENTER_HORIZONTAL or Gravity.TOP).apply {
+                topMargin = dp(64)
+            },
+        )
+        // Interval-shooting counter, top-center under the level slot.
+        intervalBadge = text("", 12f, true, Gravity.CENTER).apply {
+            setTextColor(UiToken.ACCENT)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(UiToken.GLASS_HI)
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { stopInterval() }   // tap the badge to stop
+        }
+        layer.addView(
+            intervalBadge,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.TOP,
+            ).apply { topMargin = dp(110) },
+        )
+        buildSettingsSheet()
+        // With dp-sized text the 8-row sheet is ~376dp tall and fits the 422px cover
+        // display outright; a ScrollView wrapper mis-measured and clipped the last rows.
+        layer.addView(
+            settingsSheet,
+            FrameLayout.LayoutParams(dp(380), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+
         // top bar: status + torch + remote entry
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(16), dp(16), dp(12))
+            setPadding(dp(UiToken.S5), dp(UiToken.S4), dp(UiToken.S4), dp(UiToken.S3))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xB3000000.toInt(), 0x00000000),
+                intArrayOf(UiToken.SCRIM_TOP, 0x00000000),
             )
         }
         statusView = text("正在启动…", 13f, true, Gravity.START).apply { setTextColor(Color.WHITE) }
@@ -232,24 +317,45 @@ class MainActivity : ComponentActivity() {
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
-            background = ovalBg(0x1FFFFFFF)
+            background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
             setOnClickListener { toggleTorch() }
             applyRipple(this)
             isClickable = true
         }
         torchButton.addView(torchGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        val torchParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
+        val torchParams = LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
+            rightMargin = dp(UiToken.S2)
+        }
         top.addView(torchButton, torchParams)
+
+        // Quick camera settings (resolution / fps / EIS / WB / grid / level / interval).
+        val tuneButton = FrameLayout(this).apply {
+            background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
+            setOnClickListener { toggleSettingsSheet() }
+            isClickable = true
+            applyRipple(this)
+        }
+        tuneButton.addView(
+            text("调校", 13f, true, Gravity.CENTER).apply {
+                setTextColor(Color.WHITE)
+                includeFontPadding = false
+                setPadding(0, 0, 0, 0)
+            },
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        top.addView(tuneButton, LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
+            rightMargin = dp(UiToken.S2)
+        })
 
         val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.GEAR; tint = Color.WHITE }
         val remoteButton = FrameLayout(this).apply {
-            background = ovalBg(0x1FFFFFFF)
+            background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
             setOnClickListener { showInfo(true) }
             isClickable = true
             applyRipple(this)
         }
         remoteButton.addView(remoteGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        top.addView(remoteButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        top.addView(remoteButton, LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)))
         layer.addView(
             top,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
@@ -272,24 +378,21 @@ class MainActivity : ComponentActivity() {
         layer.addView(recBadge, badgeParams)
 
         // Landscape layout for the 682x422 cover panel: shutter + record live in a vertical
-        // column on the right edge (like a handheld camera's thumb controls), while the gallery,
-        // lens swap and zoom strip sit bottom-left over the viewfinder.
+        // column on the right edge (like a handheld camera's thumb controls). Bottom-left row:
+        // gallery thumb, then the zoom pills centered in the space to its right, lens swap last.
         val leftPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(28), dp(16))
+            setPadding(dp(UiToken.S5), dp(UiToken.S3), dp(UiToken.S6), dp(UiToken.S4))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(0xE6100820.toInt(), 0x00000000),
+                intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
             )
         }
         zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.START
+            gravity = Gravity.CENTER
             visibility = View.GONE
         }
-        leftPanel.addView(zoomRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(10) })
         galleryThumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
@@ -327,21 +430,17 @@ class MainActivity : ComponentActivity() {
             leftMargin = dp(5); topMargin = dp(4)
         })
         thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(52), dp(52)))
-        val flipGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLIP; tint = Color.WHITE }
-        val flipButton = FrameLayout(this).apply {
-            background = ovalBg(0x1FFFFFFF)
-            setOnClickListener { switchLens() }
-            isClickable = true
-            applyRipple(this)
-        }
-        flipButton.addView(flipGlyph, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
 
         val leftRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         leftRow.addView(thumbStack, LinearLayout.LayoutParams(dp(66), dp(64)))
-        leftRow.addView(flipButton, LinearLayout.LayoutParams(dp(46), dp(46)).apply { leftMargin = dp(14) })
+        // Zoom pills fill the blank space to the right of the gallery thumb and center there.
+        // The lens-swap button was removed: this is a fixed rear-lens action camera.
+        leftRow.addView(zoomRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = dp(UiToken.S2); rightMargin = dp(UiToken.S2)
+        })
         leftPanel.addView(leftRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
@@ -377,9 +476,9 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = dp(9) })
         }
 
-        recordGlyph = GlyphView(this).apply { kind = GlyphView.Kind.RECORD; tint = 0xFFFF4D6D.toInt() }
+        recordGlyph = GlyphView(this).apply { kind = GlyphView.Kind.RECORD; tint = UiToken.REC }
         recordButton = FrameLayout(this).apply {
-            background = ovalBg(0x1FFFFFFF, 1, 0x66FFFFFF)
+            background = ovalBg(UiToken.GLASS, 1, 0x66FFFFFF)
             setOnClickListener { toggleRecording() }
             isClickable = true
             applyRipple(this)
@@ -399,10 +498,10 @@ class MainActivity : ComponentActivity() {
         val rightPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(26), dp(12), dp(18), dp(12))
+            setPadding(dp(UiToken.S6), dp(UiToken.S3), dp(UiToken.S4), dp(UiToken.S3))
             background = GradientDrawable(
                 GradientDrawable.Orientation.RIGHT_LEFT,
-                intArrayOf(0xE6100820.toInt(), 0x00000000),
+                intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
             )
             addView(shutterColumn, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -423,7 +522,7 @@ class MainActivity : ComponentActivity() {
 
     /** A small translucent pill behind one status line, so it stays readable on any scene. */
     private fun linkChip(): TextView = TextView(this).apply {
-        textSize = 11f
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
         setTextColor(0xF2FFFFFF.toInt())
         includeFontPadding = false
         background = GradientDrawable().apply {
@@ -453,41 +552,424 @@ class MainActivity : ComponentActivity() {
         chip.text = sb
     }
 
-    /** Rebuilds the 1x/3x/5x pills from the camera's usable zoom range (below 1x is black on this unit). */
+    /** Signature of the pill set currently built, so render() can skip needless rebuilds. */
+    private var zoomTargetsKey: String = ""
+
+    /**
+     * Zoom steps mirror the stock camera: 0.6x / 1x / 2x. Digital zoom beyond 2x only
+     * crops pixels, so no higher pill is offered. Each pill is a 48dp touch target
+     * (Android hard minimum) with >= 8dp gaps; the visible circle is smaller.
+     */
     private fun refreshZoomChips() {
         val service = CameraServerService.current ?: return
         val range = service.zoomRange() ?: return
         val (min, max) = range
         val targets = ArrayList<Float>()
-        // Only add a sub-1x step if the camera really offers one below 1x (not the case here).
+        // Sub-1x step only when the camera really offers one (whitelisted package identity).
         if (min < 0.95f) targets.add(kotlin.math.round(min * 10f) / 10f)
         targets.add(1f)
-        if (max >= 2.9f) targets.add(3f)
-        if (max >= 4.9f) targets.add(5f)
-        zoomRow.removeAllViews()
-        zoomRow.visibility = if (targets.size <= 1) View.GONE else View.VISIBLE
-        if (targets.size <= 1) return
-        val current = service.zoomRatio()
-        for (value in targets) {
-            val selected = kotlin.math.abs(current - value) < 0.15f
-            val chip = text(formatZoom(value), 12f, true, Gravity.CENTER).apply {
-                setTextColor(if (selected) 0xFF141021.toInt() else Color.WHITE)
-                background = ovalBg(if (selected) 0xFFFFFFFF.toInt() else 0x33FFFFFF, 0, 0)
-                setPadding(dp(13), dp(6), dp(13), dp(6))
-                isClickable = true
-                setOnClickListener {
-                    CameraServerService.current?.setZoom(value)
-                    postDelayed({ refreshZoomChips() }, 120)
+        if (max >= 1.9f) targets.add(2f)
+        val key = targets.joinToString(",")
+        if (key != zoomTargetsKey || zoomRow.childCount == 0) {
+            zoomTargetsKey = key
+            zoomRow.removeAllViews()
+            zoomRow.visibility = if (targets.size <= 1) View.GONE else View.VISIBLE
+            if (targets.size <= 1) return
+            for (value in targets) {
+                // 48dp FrameLayout = touch target; the visible 36dp circle is a child,
+                // so the pill looks compact but the finger never misses (Fitts's law).
+                val label = text(formatZoom(value), 12f, true, Gravity.CENTER).apply {
+                    setPadding(0, 0, 0, 0)
+                    includeFontPadding = false
                 }
+                val chip = FrameLayout(this).apply {
+                    isClickable = true
+                    setOnClickListener {
+                        CameraServerService.current?.setZoom(value)
+                        postDelayed({ refreshZoomChips() }, 120)
+                    }
+                    applyRipple(this)
+                    addView(label, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                }
+                // id = zoom value; tag is used below as the highlight-state cache.
+                chip.id = (value * 1000f).toInt()
+                zoomRow.addView(chip, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                    leftMargin = dp(4); rightMargin = dp(4)
+                })
             }
-            zoomRow.addView(chip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(4); rightMargin = dp(4) })
+        }
+        // Highlight follows the live zoom, including changes made outside the UI.
+        val current = service.zoomRatio()
+        for (i in 0 until zoomRow.childCount) {
+            val chip = zoomRow.getChildAt(i) as FrameLayout
+            val label = chip.getChildAt(0) as TextView
+            val value = chip.id / 1000f
+            val selected = kotlin.math.abs(current - value) < 0.15f
+            if (chip.tag is Boolean && chip.tag == selected) continue // no needless redraws
+            chip.tag = selected
+            label.setTextColor(if (selected) UiToken.ON_ACCENT else UiToken.TEXT_HI)
+            label.background = ovalBg(if (selected) UiToken.ACCENT else UiToken.GLASS)
         }
     }
 
     private fun formatZoom(value: Float): String =
         if (value == value.toInt().toFloat()) "${value.toInt()}x" else String.format(java.util.Locale.US, "%.1fx", value)
+
+    // ---------------------------------------------------------------- focus / EV overlay
+
+    /**
+     * Touch handling on the viewfinder layer: a quick tap focuses + meters at that point
+     * and reveals the EV slider; a long press (>= 500ms, no move) locks AE/AF until the
+     * next tap. Buttons above this layer consume their own touches, so only bare preview
+     * area reaches here.
+     */
+    private fun installFocusTouch(layer: FrameLayout) {
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var downAt = 0L
+        var moved = false
+        val longPress = Runnable {
+            if (!moved) doFocus(downX, downY, lock = true)
+        }
+        layer.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x; downY = ev.y
+                    downAt = android.os.SystemClock.elapsedRealtime()
+                    moved = false
+                    layer.postDelayed(longPress, 500)
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (kotlin.math.abs(ev.x - downX) > slop || kotlin.math.abs(ev.y - downY) > slop) {
+                        moved = true
+                        layer.removeCallbacks(longPress)
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    layer.removeCallbacks(longPress)
+                    val held = android.os.SystemClock.elapsedRealtime() - downAt
+                    if (!moved && held < 500) {
+                        // While the sheet is open, a tap on the bare preview closes it
+                        // instead of stealing focus.
+                        if (settingsSheet.visibility == View.VISIBLE) settingsSheet.visibility = View.GONE
+                        else doFocus(downX, downY, lock = false)
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    layer.removeCallbacks(longPress)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun doFocus(x: Float, y: Float, lock: Boolean) {
+        val service = CameraServerService.current ?: return
+        if (!NodeState.running.value) return
+        if (!lock && service.focusLocked()) {
+            // A plain tap while locked means "release", not "refocus here".
+            service.cancelFocus()
+            focusRing.visibility = View.GONE
+            hideEvPanel()
+            toast("已解除锁定")
+            return
+        }
+        // Map the touch into the PreviewView's own coordinate space: on the cover panel
+        // the view is laid out swapped and rotated -90°, so layer coords != view coords.
+        // View.matrix is exactly the transform the parent applies when drawing the child,
+        // so its inverse gives view-local coordinates for the metering factory.
+        val w = previewView.width.takeIf { it > 0 } ?: return
+        val h = previewView.height.takeIf { it > 0 } ?: return
+        val pts = floatArrayOf(x, y)
+        val inv = android.graphics.Matrix()
+        if (previewView.matrix.invert(inv)) inv.mapPoints(pts)
+        val vx = pts[0].coerceIn(0f, w.toFloat())
+        val vy = pts[1].coerceIn(0f, h.toFloat())
+        // PreviewView's factory knows the crop/rotation/mirror — no display lookup needed.
+        val point = previewView.meteringPointFactory.createPoint(vx, vy)
+        val ok = service.focusAtPoint(point, lock)
+        if (!ok) return
+        focusRing.locked = lock
+        // Ring lives in the same layer the touch came from, so use layer coords directly.
+        val host = focusRing.parent as View
+        val lp = focusRing.layoutParams as FrameLayout.LayoutParams
+        lp.gravity = Gravity.NO_GRAVITY
+        lp.leftMargin = (x - dp(32)).toInt().coerceIn(0, (host.width - dp(64)).coerceAtLeast(0))
+        lp.topMargin = (y - dp(32)).toInt().coerceIn(0, (host.height - dp(64)).coerceAtLeast(0))
+        focusRing.layoutParams = lp
+        focusRing.visibility = View.VISIBLE
+        // ring pop: 1.25 -> 1.0, the classic AF confirm feel
+        focusRing.animate().cancel()
+        focusRing.scaleX = 1.25f; focusRing.scaleY = 1.25f
+        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(220)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        focusHideRunnable?.let { focusRing.removeCallbacks(it) }
+        if (!lock) {
+            val hide = Runnable { focusRing.visibility = View.GONE }
+            focusHideRunnable = hide
+            focusRing.postDelayed(hide, 4000)
+            showEvPanel(x, y)
+        } else {
+            toast("已锁定对焦/曝光，点按画面解除")
+            hideEvPanel()
+        }
+    }
+
+
+    /** EV slider in a glass pill; auto-hides after 3.5s of no interaction. */
+    private fun buildEvPanel() {
+        evValue = text("EV 0.0", 12f, true, Gravity.CENTER).apply {
+            setTextColor(UiToken.TEXT_HI)
+            includeFontPadding = false
+            setPadding(0, 0, 0, 0)
+        }
+        evSlider = android.widget.SeekBar(this).apply {
+            max = 40   // -2.0 .. +2.0 EV in 0.1 steps; remapped to HAL steps on change
+            progress = 20
+            progressTintList = android.content.res.ColorStateList.valueOf(UiToken.ACCENT)
+            thumbTintList = android.content.res.ColorStateList.valueOf(UiToken.ACCENT)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar, progress: Int, fromUser: Boolean) {
+                    val ev = (progress - 20) / 10f
+                    evValue.text = String.format(java.util.Locale.US, "EV %+.1f", ev)
+                    if (fromUser) {
+                        CameraServerService.current?.setEv(ev)
+                        scheduleEvHide()
+                    }
+                }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar) {
+                    evHideRunnable?.let { evPanel.removeCallbacks(it) }
+                }
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar) { scheduleEvHide() }
+            })
+        }
+        evPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(UiToken.S4), dp(UiToken.S2), dp(UiToken.S4), dp(UiToken.S2))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(UiToken.R_PILL).toFloat()
+                setColor(UiToken.GLASS_HI)
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+            visibility = View.GONE
+            isClickable = true   // swallow touches so the slider never triggers focus
+            addView(evValue, LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(evSlider, LinearLayout.LayoutParams(0, dp(UiToken.TOUCH), 1f))
+        }
+    }
+
+    private fun showEvPanel(x: Float, y: Float) {
+        val service = CameraServerService.current ?: return
+        val (lo, hi) = service.evRange()
+        if (lo == 0f && hi == 0f) return   // HAL offers no EV control
+        val cur = service.currentEv()
+        evSlider.progress = ((cur * 10f) + 20f).toInt().coerceIn(0, 40)
+        evValue.text = String.format(java.util.Locale.US, "EV %+.1f", cur)
+        // place above the focus point, clamped inside the viewfinder (layer coords)
+        val host = evPanel.parent as View
+        val lp = evPanel.layoutParams as FrameLayout.LayoutParams
+        lp.gravity = Gravity.NO_GRAVITY
+        lp.leftMargin = (x - dp(120)).toInt().coerceIn(dp(8), (host.width - dp(248)).coerceAtLeast(dp(8)))
+        lp.topMargin = (y - dp(110)).toInt().coerceIn(dp(8), (host.height - dp(72)).coerceAtLeast(dp(8)))
+        evPanel.layoutParams = lp
+        evPanel.visibility = View.VISIBLE
+        scheduleEvHide()
+    }
+
+    private fun scheduleEvHide() {
+        evHideRunnable?.let { evPanel.removeCallbacks(it) }
+        val hide = Runnable { hideEvPanel() }
+        evHideRunnable = hide
+        evPanel.postDelayed(hide, 3500)
+    }
+
+    private fun hideEvPanel() {
+        evPanel.visibility = View.GONE
+    }
+
+    // ---------------------------------------------------------------- quick settings sheet
+
+    private fun toggleSettingsSheet() {
+        if (settingsSheet.visibility == View.VISIBLE) {
+            settingsSheet.visibility = View.GONE
+        } else {
+            rebuildSettingsSheet()
+            settingsSheet.visibility = View.VISIBLE
+        }
+    }
+
+    private fun buildSettingsSheet() {
+        settingsSheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(UiToken.S4), dp(UiToken.S2), dp(UiToken.S4), dp(UiToken.S2))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(UiToken.S4).toFloat()
+                setColor(0xF01A1D24.toInt())   // near-solid deep gray: readability over any scene
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+            visibility = View.GONE
+            isClickable = true   // swallow touches so the sheet never triggers focus
+        }
+    }
+
+    /** One option row: label + horizontal chips; the active chip gets the accent fill. */
+    private fun optionRow(label: String, options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(text(label, 12f, false, Gravity.START).apply {
+            setTextColor(UiToken.TEXT_LO)
+            setPadding(0, 0, 0, 0)
+            maxLines = 1
+        }, LinearLayout.LayoutParams(dp(60), LinearLayout.LayoutParams.WRAP_CONTENT))
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((value, caption) in options) {
+            val labelView = text(caption, 12f, true, Gravity.CENTER).apply {
+                setPadding(0, 0, 0, 0)
+                includeFontPadding = false
+                maxLines = 1
+            }
+            // 48dp touch target (design-system hard gate); the visible pill hugs the caption.
+            val chip = FrameLayout(this).apply {
+                isClickable = true
+                setOnClickListener {
+                    onPick(value)
+                    rebuildSettingsSheet()
+                }
+                addView(labelView, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, dp(32), Gravity.CENTER,
+                ))
+            }
+            val active = value == current
+            labelView.setTextColor(if (active) UiToken.ON_ACCENT else UiToken.TEXT_HI)
+            labelView.setPadding(dp(12), 0, dp(12), 0)
+            labelView.background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(if (active) UiToken.ACCENT else UiToken.SOLID)
+            }
+            chips.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(48),
+            ).apply { rightMargin = dp(UiToken.S2) })
+        }
+        row.addView(chips, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return row
+    }
+
+    private fun rebuildSettingsSheet() {
+        val service = CameraServerService.current
+        val s = service?.settings() ?: prefs.loadSettings()
+        settingsSheet.removeAllViews()
+        settingsSheet.addView(optionRow("画质", listOf("HD" to "720p", "FHD" to "1080p", "UHD" to "4K"), s.videoQuality) {
+            service?.updateSettings(s.copy(videoQuality = it))
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("帧率", listOf("30" to "30fps", "60" to "60fps"), s.videoFps.toString()) {
+            service?.updateSettings(s.copy(videoFps = it.toInt()))
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("防抖", listOf("true" to "开", "false" to "关"), s.stabilization.toString()) {
+            service?.updateSettings(s.copy(stabilization = it.toBoolean()))
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("白平衡", listOf(
+            "AUTO" to "自动", "DAYLIGHT" to "日光", "CLOUDY" to "阴天",
+            "INCANDESCENT" to "白炽", "FLUORESCENT" to "荧光",
+        ), s.whiteBalance) {
+            service?.updateSettings(s.copy(whiteBalance = it))
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("网格", listOf("true" to "开", "false" to "关"), prefs.gridOn().toString()) {
+            prefs.setGridOn(it.toBoolean())
+            gridView.visibility = if (it.toBoolean()) View.VISIBLE else View.GONE
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("水平仪", listOf("true" to "开", "false" to "关"), prefs.levelOn().toString()) {
+            prefs.setLevelOn(it.toBoolean())
+            levelView.visibility = if (it.toBoolean()) View.VISIBLE else View.GONE
+            if (it.toBoolean()) startLevelSensor() else stopLevelSensor()
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("间隔拍", listOf("0" to "关", "2" to "2s", "5" to "5s", "10" to "10s", "30" to "30s"), s.intervalSec.toString()) {
+            val sec = it.toInt()
+            service?.updateSettings(s.copy(intervalSec = sec))
+            if (sec > 0) startInterval(sec) else stopInterval()
+        })
+        settingsSheet.addView(space(UiToken.S3))
+        settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
+            setTextColor(UiToken.TEXT_LO)
+            setPadding(0, 0, 0, 0)
+            maxLines = 1
+            isClickable = true
+            setOnClickListener { settingsSheet.visibility = View.GONE }
+        })
+    }
+
+    // ---------------------------------------------------------------- spirit level
+
+    private fun startLevelSensor() {
+        if (sensorListener != null) return
+        val sm = getSystemService(android.content.Context.SENSOR_SERVICE) as android.hardware.SensorManager
+        val a = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) ?: return
+        sensorManager = sm
+        accel = a
+        val listener = object : android.hardware.SensorEventListener {
+            override fun onSensorChanged(event: android.hardware.SensorEvent) {
+                // low-pass gravity estimate, then roll = atan2(x, y)
+                val k = 0.15f
+                gravityVec[0] = gravityVec[0] * (1 - k) + event.values[0] * k
+                gravityVec[1] = gravityVec[1] * (1 - k) + event.values[1] * k
+                gravityVec[2] = gravityVec[2] * (1 - k) + event.values[2] * k
+                val roll = Math.toDegrees(
+                    kotlin.math.atan2(gravityVec[0].toDouble(), gravityVec[1].toDouble()),
+                ).toFloat()
+                levelView.rollDegrees = roll
+            }
+            override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+        }
+        sensorListener = listener
+        sm.registerListener(listener, a, android.hardware.SensorManager.SENSOR_DELAY_UI)
+    }
+
+    private fun stopLevelSensor() {
+        sensorListener?.let { sensorManager?.unregisterListener(it) }
+        sensorListener = null
+    }
+
+    // ---------------------------------------------------------------- interval shooting
+
+    private fun startInterval(sec: Int) {
+        stopInterval()
+        intervalCount = 0
+        intervalBadge.visibility = View.VISIBLE
+        intervalBadge.text = "间隔拍 ${sec}s · 0 张 · 点按停止"
+        intervalJob = lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(sec * 1000L)
+                if (!NodeState.running.value || NodeState.recording.value) continue
+                val entry = withContext(Dispatchers.IO) {
+                    runCatching { CameraServerService.current?.takePhoto() }.getOrNull()
+                }
+                if (entry != null) {
+                    intervalCount++
+                    intervalBadge.text = "间隔拍 ${sec}s · $intervalCount 张 · 点按停止"
+                    refreshThumb()
+                }
+            }
+        }
+    }
+
+    private fun stopInterval() {
+        intervalJob?.cancel()
+        intervalJob = null
+        if (::intervalBadge.isInitialized) intervalBadge.visibility = View.GONE
+    }
 
     private fun buildInfoLayer(): View {
         val scroll = ScrollView(this)
@@ -593,9 +1075,29 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.bleError.collect { render() } }
                 launch { NodeState.remoteCount.collect { render() } }
                 launch {
+                    NodeState.notice.collect { msg ->
+                        if (msg.isNotEmpty()) {
+                            toast(msg)
+                            NodeState.notice.value = ""
+                        }
+                    }
+                }
+                launch {
                     while (true) {
                         kotlinx.coroutines.delay(3000)
                         if (infoLayer.visibility == View.VISIBLE) render()
+                    }
+                }
+                launch {
+                    // Zoom can change outside the UI (web/probe); StateFlows won't
+                    // fire then, so poll the pills cheaply while the cover is up.
+                    while (true) {
+                        kotlinx.coroutines.delay(500)
+                        if (cameraLayer.visibility == View.VISIBLE &&
+                            NodeState.running.value && !NodeState.recording.value
+                        ) {
+                            runCatching { refreshZoomChips() }
+                        }
                     }
                 }
                 launch { NodeState.recording.collect { render(); renderRecording() } }
@@ -627,8 +1129,8 @@ class MainActivity : ComponentActivity() {
             else -> "服务未启动"
         }
         refreshLink()
-        if (running && !NodeState.recording.value && zoomRow.childCount == 0) {
-            previewView.postDelayed({ runCatching { refreshZoomChips() } }, 400)
+        if (running && !NodeState.recording.value) {
+            runCatching { refreshZoomChips() }
         }
         addressView.text = "网页控制 http://${NodeState.ip.value}:${NodeState.port.value}/ui?c=${NodeState.pin.value}"
         val port = NodeState.port.value
@@ -684,8 +1186,8 @@ class MainActivity : ComponentActivity() {
 
         recBadge.visibility = if (recording) View.VISIBLE else View.GONE
         recordGlyph.kind = if (recording) GlyphView.Kind.STOP else GlyphView.Kind.RECORD
-        recordGlyph.tint = if (recording) Color.WHITE else 0xFFFF4D6D.toInt()
-        recordButton.background = ovalBg(if (recording) 0xFFE5243F.toInt() else 0x1FFFFFFF, if (recording) 0 else 1, 0x66FFFFFF)
+        recordGlyph.tint = if (recording) Color.WHITE else UiToken.REC
+        recordButton.background = ovalBg(if (recording) UiToken.REC_SOLID else UiToken.GLASS, if (recording) 0 else 1, 0x66FFFFFF)
         recordLabel.text = if (recording) "停止" else "录像"
         // Dim only while the clip is being finalized; taps are ignored in that window.
         recordButton.alpha = if (saving) 0.45f else 1f
@@ -760,6 +1262,14 @@ class MainActivity : ComponentActivity() {
         if (previewAttached) return
         service.attachPreview(previewView.surfaceProvider)
         previewAttached = true
+        // The service may still be binding use cases; re-attach once it settles so the
+        // surface provider lands on a live Preview (cold-start race: running flips true
+        // before observeState subscribes, so the StateFlow-driven attach never fires).
+        previewView.postDelayed({
+            if (previewAttached && NodeState.running.value) {
+                CameraServerService.current?.attachPreview(previewView.surfaceProvider)
+            }
+        }, 900)
     }
 
     private fun capturePhoto() {
@@ -812,26 +1322,13 @@ class MainActivity : ComponentActivity() {
     }
 
 
-    private fun switchLens() {
-        val service = CameraServerService.current ?: return
-        lifecycleScope.launch {
-            val count = withContext(Dispatchers.IO) { service.lensCount() }
-            if (count < 2) {
-                toast("本机只有一个摄像头")
-                return@launch
-            }
-            val label = withContext(Dispatchers.IO) { service.switchLens() }
-            toast(if (label.isEmpty()) "已切换镜头" else label)
-        }
-    }
-
     private fun toggleTorch() {
         val service = CameraServerService.current ?: return
         val next = !service.isTorchOn()
         val ok = service.setTorch(next)
         val on = ok && next
-        torchGlyph.tint = if (on) 0xFFFFC857.toInt() else Color.WHITE
-        torchButton.background = ovalBg(if (on) 0x33FFC857 else 0x1FFFFFFF)
+        torchGlyph.tint = if (on) UiToken.ACCENT else Color.WHITE
+        torchButton.background = ovalBg(if (on) 0x33FFC857 else UiToken.GLASS, 1, UiToken.HAIRLINE)
         if (!ok && next) toast("这台设备没有闪光灯")
     }
 
@@ -1042,7 +1539,9 @@ class MainActivity : ComponentActivity() {
     private fun text(value: String, sizeSp: Float, bold: Boolean, gravity: Int): TextView =
         TextView(this).apply {
             text = value
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            // dp, not sp: the cover display runs font_scale 1.88 and camera chrome
+            // must keep its designed size regardless of the system font setting.
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeSp)
             if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
             this.gravity = gravity
             setPadding(0, dp(4), 0, dp(4))
@@ -1052,7 +1551,7 @@ class MainActivity : ComponentActivity() {
     private fun settingSwitch(label: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch =
         Switch(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
             setTextColor(0xFFF2F0F5.toInt())
             isChecked = checked
             setPadding(0, dp(6), 0, dp(6))
@@ -1082,7 +1581,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {        text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER
         setPadding(dp(14), dp(8), dp(14), dp(8))

@@ -22,6 +22,10 @@ class Prefs(context: Context) : KeyValueStore {
         previewFps = sp.getInt("settings.previewFps", 10),
         previewWidth = sp.getInt("settings.previewWidth", 960),
         recordAudio = sp.getBoolean("settings.recordAudio", false),
+        videoFps = sp.getInt("settings.videoFps", 30),
+        stabilization = sp.getBoolean("settings.stabilization", true),
+        whiteBalance = sp.getString("settings.whiteBalance", "AUTO") ?: "AUTO",
+        intervalSec = sp.getInt("settings.intervalSec", 0),
     ).sanitized()
 
     fun saveSettings(settings: NodeSettings) {
@@ -31,8 +35,18 @@ class Prefs(context: Context) : KeyValueStore {
             .putInt("settings.previewFps", settings.previewFps)
             .putInt("settings.previewWidth", settings.previewWidth)
             .putBoolean("settings.recordAudio", settings.recordAudio)
+            .putInt("settings.videoFps", settings.videoFps)
+            .putBoolean("settings.stabilization", settings.stabilization)
+            .putString("settings.whiteBalance", settings.whiteBalance)
+            .putInt("settings.intervalSec", settings.intervalSec)
             .apply()
     }
+
+    fun gridOn(): Boolean = sp.getBoolean("ui.grid", false)
+    fun setGridOn(on: Boolean) { sp.edit().putBoolean("ui.grid", on).apply() }
+
+    fun levelOn(): Boolean = sp.getBoolean("ui.level", false)
+    fun setLevelOn(on: Boolean) { sp.edit().putBoolean("ui.level", on).apply() }
 
     fun serverPort(): Int = sp.getInt("settings.port", 8765)
 

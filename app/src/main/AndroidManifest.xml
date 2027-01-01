@@ -78,8 +78,10 @@
         <activity
             android:name=".ui.MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
+            android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTop"
+            android:lockTaskMode="if_whitelisted"
             android:screenOrientation="landscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

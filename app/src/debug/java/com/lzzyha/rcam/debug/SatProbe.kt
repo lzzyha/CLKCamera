@@ -66,6 +66,16 @@ class SatProbe(
     @Volatile private var lastResultJson: String = "{}"
     @Volatile private var sessionError: String = ""
 
+    // Buffer-level diagnostics: distinguishes "HAL never wrote the buffer" from
+    // "HAL wrote an all-zero buffer", and records per-frame luma history.
+    @Volatile private var bufFailCount = 0L
+    @Volatile private var bufFailReasons: String = ""
+    @Volatile private var reqFailCount = 0L
+    @Volatile private var seqErrorCount = 0L
+    private var lumaHistory = StringBuilder()
+    @Volatile private var firstSampleJson: String = "{}"
+    @Volatile private var nonZeroFrames = 0L
+
     // ------------------------------------------------------------------ info / keys
 
     override fun info(): String {
@@ -163,14 +173,15 @@ class SatProbe(
         val applied = LinkedHashMap<String, String>()
         val rejected = LinkedHashMap<String, String>()
 
-        // 1) plain CameraX zoom (clamped by CameraX itself)
+        // 1) production zoom path (same call the UI zoom pills make), unless rawZoom=true
         params["zoom"]?.toFloatOrNull()?.let { z ->
-            val ok = runCatching {
-                androidx.camera.camera2.interop.Camera2CameraControl.from(control)
-                val future = control.setZoomRatio(z)
-                future.get(3, TimeUnit.SECONDS)
+            if (params["rawZoom"]?.toBooleanStrictOrNull() == true) {
+                val ok = runCatching { control.setZoomRatio(z).get(3, TimeUnit.SECONDS) }
+                applied["camerax.zoomRatio"] = if (ok.isSuccess) "$z" else "failed: ${ok.exceptionOrNull()?.message}"
+            } else {
+                val ok = runCatching { access.setZoom(z) }.getOrDefault(false)
+                applied["production.setZoom"] = if (ok) "$z" else "failed"
             }
-            applied["camerax.zoomRatio"] = if (ok.isSuccess) "$z" else "failed: ${ok.exceptionOrNull()?.message}"
         }
 
         // 2) vendor / standard capture-request options through interop
@@ -277,6 +288,13 @@ class SatProbe(
 
         frameCount = 0
         sessionError = ""
+        bufFailCount = 0
+        bufFailReasons = ""
+        reqFailCount = 0
+        seqErrorCount = 0
+        nonZeroFrames = 0
+        lumaHistory = StringBuilder()
+        firstSampleJson = "{}"
         val before = SystemClock.elapsedRealtime()
         runCatching {
             sess.setRepeatingRequest(req.build(), captureCallback, handler)
@@ -289,11 +307,18 @@ class SatProbe(
             "cameraId" to id,
             "mode" to mode,
             "zoom" to zoom,
+            "physicalId" to (params["physicalId"] ?: ""),
             "applied" to applied,
             "rejected" to rejected,
             "framesInWindow" to frames,
             "elapsedMs" to (SystemClock.elapsedRealtime() - before),
             "sessionError" to sessionError,
+            "bufferLost" to bufFailCount,
+            "bufferLostDetail" to bufFailReasons,
+            "sequenceAborted" to seqErrorCount,
+            "nonZeroFrames" to nonZeroFrames,
+            "lumaHistory" to lumaHistory.toString(),
+            "firstSample" to Json.raw(firstSampleJson),
             "sample" to Json.raw(lastSampleJson),
             "result" to Json.raw(lastResultJson),
         )
@@ -309,6 +334,12 @@ class SatProbe(
         "cameraId" to openId,
         "frames" to frameCount,
         "sessionError" to sessionError,
+        "bufferLost" to bufFailCount,
+        "bufferLostDetail" to bufFailReasons,
+        "sequenceAborted" to seqErrorCount,
+        "nonZeroFrames" to nonZeroFrames,
+        "lumaHistory" to lumaHistory.toString(),
+        "firstSample" to Json.raw(firstSampleJson),
         "sample" to Json.raw(lastSampleJson),
         "result" to Json.raw(lastResultJson),
     )
@@ -336,7 +367,9 @@ class SatProbe(
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 frameCount++
-                lastSampleJson = sampleYuv(img)
+                val s = sampleYuv(img)
+                if (frameCount == 1L) firstSampleJson = s
+                lastSampleJson = s
             } finally {
                 img.close()
             }
@@ -346,7 +379,14 @@ class SatProbe(
         // Some HALs refuse a session with a single YUV output; a tiny dummy SurfaceTexture
         // preview target can be added with preview=true.
         val outputs = ArrayList<OutputConfiguration>()
-        outputs.add(OutputConfiguration(yuvReader.surface))
+        val mainOut = OutputConfiguration(yuvReader.surface)
+        // physicalId=<id>: explicitly request a physical-camera stream (Camera2 multi-cam API)
+        val physId = params["physicalId"]?.takeIf { it.isNotBlank() && it != "none" }
+        if (physId != null) {
+            runCatching { mainOut.setPhysicalCameraId(physId) }
+                .onFailure { return "setPhysicalCameraId($physId) threw: ${it.message}" }
+        }
+        outputs.add(mainOut)
         if (params["dummyPreview"]?.toBooleanStrictOrNull() == true) {
             val st = SurfaceTexture(0).apply { setDefaultBufferSize(320, 240) }
             texture = st
@@ -435,6 +475,12 @@ class SatProbe(
         texture = null
         openId = null
         frameCount = 0
+        bufFailCount = 0
+        bufFailReasons = ""
+        seqErrorCount = 0
+        nonZeroFrames = 0
+        lumaHistory = StringBuilder()
+        firstSampleJson = "{}"
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -444,24 +490,31 @@ class SatProbe(
         override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
             sessionError = "capture failed: reason=${failure.reason} frame=${failure.frameNumber}"
         }
+        override fun onCaptureBufferLost(s: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+            bufFailCount++
+            if (bufFailReasons.length < 300) {
+                bufFailReasons += (if (bufFailReasons.isEmpty()) "" else ";") + "lost@$frameNumber"
+            }
+        }
+        override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) {
+            seqErrorCount++
+            sessionError = "sequence aborted seq=$sequenceId"
+        }
     }
 
-    private fun sampleYuv(img: android.media.Image): String {
-        val y = img.planes[0]
-        val buf = y.buffer
-        val rowStride = y.rowStride
-        val pixelStride = y.pixelStride
+    private fun planeStats(p: android.media.Image.Plane, w: Int, h: Int, step: Int): Triple<Double, Int, Int> {
+        val buf = p.buffer
+        val rs = p.rowStride
+        val ps = p.pixelStride
         var sum = 0L
         var n = 0
         var min = 255
         var max = 0
-        val w = img.width
-        val h = img.height
         var row = 0
         while (row < h) {
             var col = 0
             while (col < w) {
-                val idx = row * rowStride + col * pixelStride
+                val idx = row * rs + col * ps
                 if (idx < buf.limit()) {
                     val v = buf.get(idx).toInt() and 0xFF
                     sum += v
@@ -469,18 +522,72 @@ class SatProbe(
                     if (v < min) min = v
                     if (v > max) max = v
                 }
-                col += 16
+                col += step
             }
-            row += 16
+            row += step
+        }
+        return Triple(if (n > 0) sum.toDouble() / n else -1.0, min, max)
+    }
+
+    private fun sampleYuv(img: android.media.Image): String {
+        val w = img.width
+        val h = img.height
+        val planes = img.planes
+        val (avgY, minY, maxY) = planeStats(planes[0], w, h, 16)
+        // Chroma: for a truly black (unwritten) buffer U/V stay at 0; for a real
+        // black scene the encoder still writes neutral chroma (128).
+        val uv = if (planes.size >= 3) {
+            val (avgU, minU, maxU) = planeStats(planes[1], w / 2, h / 2, 8)
+            val (avgV, minV, maxV) = planeStats(planes[2], w / 2, h / 2, 8)
+            Json.obj(
+                "avgU" to avgU, "minU" to minU, "maxU" to maxU,
+                "avgV" to avgV, "minV" to minV, "maxV" to maxV,
+            )
+        } else "{}"
+        // Dense full-frame scan of the Y plane (every pixel) to rule out a
+        // sampling artefact of the 16px stride.
+        val ybuf = planes[0].buffer
+        val rs = planes[0].rowStride
+        var denseSum = 0L
+        var denseN = 0
+        var denseNonZero = 0
+        var row = 0
+        while (row < h) {
+            val base = row * rs
+            var col = 0
+            while (col < w) {
+                val idx = base + col
+                if (idx < ybuf.limit()) {
+                    val v = ybuf.get(idx).toInt() and 0xFF
+                    denseSum += v
+                    denseN++
+                    if (v != 0) denseNonZero++
+                }
+                col += 4
+            }
+            row += 4
+        }
+        if (avgY > 0.5) nonZeroFrames++
+        if (lumaHistory.length < 400) {
+            if (lumaHistory.isNotEmpty()) lumaHistory.append(",")
+            lumaHistory.append("%.1f".format(avgY))
         }
         return Json.obj(
             "at" to SystemClock.elapsedRealtime(),
             "size" to "${w}x$h",
-            "avgY" to if (n > 0) sum.toDouble() / n else -1.0,
-            "minY" to min,
-            "maxY" to max,
-            "samples" to n,
+            "avgY" to avgY,
+            "minY" to minY,
+            "maxY" to maxY,
+            "samples" to denseN,
+            "denseAvgY" to if (denseN > 0) denseSum.toDouble() / denseN else -1.0,
+            "denseNonZeroPx" to denseNonZero,
+            "rowStride" to rs,
+            "pixelStride" to planes[0].pixelStride,
+            "yBufLimit" to ybuf.limit(),
+            "planeCount" to planes.size,
+            "chroma" to Json.raw(uv),
             "timestamp" to img.timestamp,
+            "format" to img.format,
         )
     }
 

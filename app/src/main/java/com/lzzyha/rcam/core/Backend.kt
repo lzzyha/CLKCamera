@@ -37,6 +37,14 @@ data class NodeSettings(
     val previewFps: Int = 10,
     val previewWidth: Int = 960,
     val recordAudio: Boolean = false,
+    /** Recording frame rate: 30 or 60 (action-cam style). HAL offers both at HD/FHD/UHD. */
+    val videoFps: Int = 30,
+    /** Video stabilization (EIS). HAL supports it on every lens at every quality. */
+    val stabilization: Boolean = true,
+    /** White balance preset: AUTO / DAYLIGHT / CLOUDY / INCANDESCENT / FLUORESCENT. */
+    val whiteBalance: String = "AUTO",
+    /** Interval shooting (time-lapse): seconds between shots, 0 = off. */
+    val intervalSec: Int = 0,
 ) {
     fun sanitized(): NodeSettings = copy(
         photoQuality = photoQuality.coerceIn(50, 100),
@@ -46,6 +54,12 @@ data class NodeSettings(
         },
         previewFps = previewFps.coerceIn(1, 30),
         previewWidth = previewWidth.coerceIn(480, 1920),
+        videoFps = if (videoFps == 60) 60 else 30,
+        whiteBalance = when (whiteBalance.uppercase()) {
+            "AUTO", "DAYLIGHT", "CLOUDY", "INCANDESCENT", "FLUORESCENT" -> whiteBalance.uppercase()
+            else -> "AUTO"
+        },
+        intervalSec = intervalSec.coerceIn(0, 3600),
     )
 
     fun toJson(): String = Json.obj(
@@ -54,6 +68,10 @@ data class NodeSettings(
         "previewFps" to previewFps,
         "previewWidth" to previewWidth,
         "recordAudio" to recordAudio,
+        "videoFps" to videoFps,
+        "stabilization" to stabilization,
+        "whiteBalance" to whiteBalance,
+        "intervalSec" to intervalSec,
     )
 }
 
@@ -131,4 +149,11 @@ interface CameraSessionAccess {
     fun cameraControl(): androidx.camera.core.CameraControl?
     fun cameraInfo(): androidx.camera.core.CameraInfo?
     fun sessionDescription(): String
+
+    /** Production zoom entry, so the debug probe exercises the exact UI path. */
+    fun setZoom(ratio: Float): Boolean = cameraControl()?.setZoomRatio(ratio) != null
+
+    /** Effective zoom as the production code tracks it. */
+    fun currentZoom(): Float =
+        cameraInfo()?.zoomState?.value?.zoomRatio ?: 1f
 }

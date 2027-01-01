@@ -31,4 +31,7 @@ object NodeState {
     /** 已通过 AUTH 的 BLE 遥控端（小程序）数量。 */
     val remoteCount = MutableStateFlow(0)
     val remoteOn = MutableStateFlow(false)
+
+    /** One-shot capability notice (e.g. "this lens tops out at 1080p"); UI toasts then clears. */
+    val notice = MutableStateFlow("")
 }

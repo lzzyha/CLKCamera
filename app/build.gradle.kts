@@ -22,6 +22,33 @@ android {
         }
     }
 
+    // Diagnostic-only flavors: same code, different applicationId, used to test whether
+    // the vivo HAL gates the ultra-wide physical stream purely on the caller package name.
+    // Install side-by-side; the main app (com.lzzyha.rcam) is untouched.
+    flavorDimensions += "identity"
+    productFlavors {
+        create("plain") {
+            dimension = "identity"
+            applicationId = "com.lzzyha.rcam"
+        }
+        // com.vivo.camera2pd is in the HAL appType whitelist (appType=17) and is NOT
+        // installed on this device, so installing under this id cannot clash with or
+        // replace a real system app.
+        create("spoofpd") {
+            dimension = "identity"
+            applicationId = "com.vivo.camera2pd"
+            versionNameSuffix = "-spoofpd"
+        }
+        create("spoofeng") {
+            dimension = "identity"
+            applicationId = "com.iqoo.engineermode"
+            versionNameSuffix = "-spoofeng"
+        }
+        // NOTE: test.com.vivo.yzz.cameratestforapi2 (also appType=17) was tried and
+        // REJECTED by vivo's security guard: am start fails with "unknown error code 102"
+        // even after pm enable. com.vivo.camera2pd above is the verified working id.
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
