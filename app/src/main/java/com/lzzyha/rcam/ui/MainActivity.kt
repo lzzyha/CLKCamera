@@ -103,7 +103,6 @@ class MainActivity : ComponentActivity() {
     private var gravityVec = FloatArray(3)
     private var sensorListener: android.hardware.SensorEventListener? = null
     private lateinit var loopBadge: TextView
-    private lateinit var prerecIcon: GlyphView
 
     private lateinit var addressView: TextView
     private lateinit var hotspotView: TextView
@@ -715,29 +714,6 @@ class MainActivity : ComponentActivity() {
             ).apply { topMargin = dp(62) },
         )
 
-        // Pre-record lamp: a small always-visible icon stacked above the battery cell.
-        // Colored while the buffer rolls, gray when the feature is off (user request:
-        // no text banner, just a lamp). Tapping it toggles the feature.
-        prerecIcon = GlyphView(this).apply {
-            kind = GlyphView.Kind.PREREC
-            tint = 0xFF7E7391.toInt()
-            isClickable = true
-            setOnClickListener {
-                val service = CameraServerService.current ?: run { toast("服务还没起来"); return@setOnClickListener }
-                val s = prefs.loadSettings()
-                val on = !s.prerecOn
-                // Must not run on the main thread: starting the buffer awaits the camera
-                // thread, which in turn posts binding work back to the main thread —
-                // calling it here would deadlock the two (buffer never starts).
-                lifecycleScope.launch {
-                    withContext(Dispatchers.IO) { service.updateSettings(s.copy(prerecOn = on)) }
-                    refreshPrerecIcon()
-                    toast(if (on) "预录已开：缓冲最近 ${s.prerecSec}s" else "预录已关")
-                }
-            }
-        }
-        refreshPrerecIcon()
-
         // Battery readout pinned bottom-left (user request): cell icon + percent.
         // Green > 20%, amber 10–20%, red below; refreshed by the 3s ticker.
         batteryIcon = GlyphView(this).apply { kind = GlyphView.Kind.BATTERY }
@@ -757,23 +733,10 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { leftMargin = dp(2) })
         }
-        // Pre-record lamp sits directly above the battery cell (user request), so the
-        // whole left cluster is one vertical column: lamp, then cell + percent.
-        val batteryColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.START
-            addView(prerecIcon, LinearLayout.LayoutParams(dp(13), dp(13)).apply {
-                leftMargin = dp(1)
-                bottomMargin = dp(2)
-            })
-            addView(batteryRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
-        }
         // Hugs the left edge (user: percent overlapped the strip); compact icon/text
         // keep the whole row clear of the centered strip group.
         layer.addView(
-            batteryColumn,
+            batteryRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.BOTTOM,
@@ -788,24 +751,14 @@ class MainActivity : ComponentActivity() {
             layer.offsetDescendantRectToMyCoords(modeStrip, stripRect)
             val rowRect = android.graphics.Rect(0, 0, batteryRow.width, batteryRow.height)
             layer.offsetDescendantRectToMyCoords(batteryRow, rowRect)
-            batteryColumn.translationY = (stripRect.centerY() - rowRect.centerY()).toFloat()
+            batteryRow.translationY = (stripRect.centerY() - rowRect.centerY()).toFloat()
         }
         bottomPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignBattery() }
-        batteryColumn.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignBattery() }
+        batteryRow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignBattery() }
         refreshBattery()
         refreshModeStrip()
         refreshShutterForMode()
         return layer
-    }
-
-    /**
-     * Pre-record lamp color: amber while the feature is on, gray when off. Follows the
-     * persisted switch (not the momentary buffer state) so the lamp does not blink out
-     * every time a shot or a clip temporarily parks the buffer.
-     */
-    private fun refreshPrerecIcon() {
-        if (!::prerecIcon.isInitialized) return
-        prerecIcon.tint = if (prefs.loadSettings().prerecOn) UiToken.ACCENT else 0xFF7E7391.toInt()
     }
 
     /** Read the battery directly (no service dependency) and paint icon + percent. */
@@ -1387,23 +1340,6 @@ class MainActivity : ComponentActivity() {
             service?.updateSettings(s.copy(loopMaxMb = it.toInt()))
         })
         settingsSheet.addView(space(UiToken.S2))
-        // Pre-record: rolling buffer kept while idle; the shutter press keeps the
-        // footage from before the press. Costs standby power and (on this HAL)
-        // pauses the live preview while buffering — hence opt-in, default off.
-        settingsSheet.addView(optionRow("预录", listOf("false" to "关", "true" to "开"), s.prerecOn.toString()) {
-            val on = it.toBoolean()
-            // Off the main thread: starting the buffer waits on the camera thread, which
-            // posts binding work back to main (see the lamp's click handler).
-            lifecycleScope.launch {
-                withContext(Dispatchers.IO) { service?.updateSettings(s.copy(prerecOn = on)) }
-                refreshPrerecIcon()
-                toast(if (on) "预录已开：缓冲最近 ${s.prerecSec}s（缓冲期间远端预览暂停）" else "预录已关")
-            }
-        })
-        settingsSheet.addView(space(UiToken.S2))
-        settingsSheet.addView(optionRow("预录时长", listOf("5" to "5秒", "10" to "10秒", "15" to "15秒", "30" to "30秒"), s.prerecSec.toString()) {
-            service?.updateSettings(s.copy(prerecSec = it.toInt()))
-        })
         settingsSheet.addView(space(UiToken.S3))
         settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
             setTextColor(UiToken.TEXT_LO)
@@ -1617,8 +1553,6 @@ class MainActivity : ComponentActivity() {
                         if (infoLayer.visibility == View.VISIBLE) render()
                         if (cameraLayer.visibility == View.VISIBLE) {
                             refreshBattery()
-                            // The web console can flip the switch without a local tap.
-                            refreshPrerecIcon()
                         }
                         // The ROM can move a live activity to the inner display without
                         // any lifecycle callback; park this copy so the cover stays real.
@@ -1680,7 +1614,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                launch { NodeState.prerecActive.collect { refreshPrerecIcon() } }
                 // Web/BLE can flip overlays and settings without any local tap; poll the
                 // persisted state cheaply so the cover screen never lies about them.
                 launch {

@@ -143,7 +143,6 @@ class ApiRoutes(
                     "loopActive" to s.loopActive,
                     "loopSegments" to s.loopSegments,
                     "loopSec" to s.loopSec,
-                    "prerecActive" to s.prerecActive,
                     "intervalActive" to backend.intervalActive(),
                     "intervalCount" to backend.intervalCount(),
                     "previewLive" to s.previewLive,
@@ -485,8 +484,6 @@ class ApiRoutes(
                     intervalSec = body["intervalSec"]?.toIntOrNull() ?: current.intervalSec,
                     loopSec = body["loopSec"]?.toIntOrNull() ?: current.loopSec,
                     loopMaxMb = body["loopMaxMb"]?.toIntOrNull() ?: current.loopMaxMb,
-                    prerecOn = body["prerecOn"]?.toBooleanStrictOrNull() ?: current.prerecOn,
-                    prerecSec = body["prerecSec"]?.toIntOrNull() ?: current.prerecSec,
                 ).sanitized()
                 backend.updateSettings(updated)
                 HttpResponse.json(200, updated.toJson())

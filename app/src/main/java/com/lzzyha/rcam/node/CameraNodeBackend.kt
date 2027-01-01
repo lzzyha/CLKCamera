@@ -38,15 +38,6 @@ class CameraNodeBackend(
         Thread(r, "rcam-gallery").apply { isDaemon = true }
     }
 
-    /**
-     * Pre-record gets its own thread: its stop path awaits the rolling segment's
-     * finalize, which must never queue behind the caller (interval/loop workers
-     * call into it and would deadlock on a shared single thread).
-     */
-    private val prerecExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "rcam-prerec").apply { isDaemon = true }
-    }
-
     @Volatile
     private var frame: Frame? = null
 
@@ -116,9 +107,8 @@ class CameraNodeBackend(
 
     override fun status(): StatusInfo {
         val controller = camera
-        // The pre-record buffer also sets the raw HAL flag while merely standing by;
-        // judge by the user-visible recording state so standby never reports "recording"
-        // (and never subtracts a stale recordingStartedAt into a bogus multi-hour value).
+        // Judge by the user-visible recording state and require a live start timestamp,
+        // so a stale recordingStartedAt can never turn into a bogus multi-hour value.
         val recording = NodeState.recording.value && controller?.isRecording == true
         return StatusInfo(
             state = if (recording) "recording" else "idle",
@@ -132,7 +122,6 @@ class CameraNodeBackend(
             loopActive = loopJob != null,
             loopSegments = loopFinished,
             loopSec = settingsCache.loopSec,
-            prerecActive = prerecJob != null,
             previewLive = controller?.remotePreviewLive ?: true,
         )
     }
@@ -141,10 +130,7 @@ class CameraNodeBackend(
     fun shutdownWorkers() {
         stopLoop()
         stopInterval()
-        stopPrerec()
-        clearPrerecFiles()
         workerExecutor.shutdownNow()
-        prerecExecutor.shutdownNow()
         publishExecutor.shutdownNow()
     }
 
@@ -152,54 +138,17 @@ class CameraNodeBackend(
 
     override fun capturePhoto(): MediaEntry {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
-        // Raw HAL isRecording is also true during pre-record standby; only a real
-        // user-visible recording blocks the shutter.
-        if (NodeState.recording.value && controller.isRecording)
-            throw IllegalStateException("cannot take a photo while recording")
+        if (controller.isRecording) throw IllegalStateException("cannot take a photo while recording")
         if (loopJob != null) throw IllegalStateException("循环录像中不能拍照")
-        // The pre-record buffer owns the encoder while idle; pause it for the shot
-        // and roll it again afterwards. The buffer footage survives the pause.
-        val resumePrerec = prerecJob != null
-        if (resumePrerec) {
-            stopPrerec()
-            val deadline = SystemClock.elapsedRealtime() + 6000
-            while (controller.isRecording && SystemClock.elapsedRealtime() < deadline) {
-                Thread.sleep(100)
-            }
-        }
-        try {
-            // Tell the on-device preview to flash, whoever pressed the shutter.
-            NodeState.photoTick.value = NodeState.photoTick.value + 1
-            val file = media.newPhotoFile()
-            controller.capturePhoto(file)
-            media.refresh()
-            // Photos are small: publish synchronously so the system gallery has it by the
-            // time the remote side shows the thumbnail.
-            runCatching { GalleryPublisher.publish(context, file) }
-            return media.entry(file.name) ?: throw IllegalStateException("photo written but not readable")
-        } finally {
-            if (resumePrerec) startPrerec()
-        }
-    }
-
-    /**
-     * Single ownership rule: loop / interval / pre-record / manual recording all share
-     * one encoder and one worker thread, so starting any of them parks the others
-     * first. [resumePrerecAfter] remembers to roll the buffer again when the owner stops.
-     */
-    @Volatile
-    private var resumePrerecAfter = false
-
-    /** Parks the pre-record buffer and waits for its rolling segment to finalize. */
-    private fun parkPrerec(): List<File> {
-        if (prerecJob == null) return emptyList()
-        stopPrerec()
-        val controller = camera
-        val deadline = SystemClock.elapsedRealtime() + 6000
-        while (controller?.isRecording == true && SystemClock.elapsedRealtime() < deadline) {
-            Thread.sleep(100)
-        }
-        return media.prerecFilesOldestFirst()
+        // Tell the on-device preview to flash, whoever pressed the shutter.
+        NodeState.photoTick.value = NodeState.photoTick.value + 1
+        val file = media.newPhotoFile()
+        controller.capturePhoto(file)
+        media.refresh()
+        // Photos are small: publish synchronously so the system gallery has it by the
+        // time the remote side shows the thumbnail.
+        runCatching { GalleryPublisher.publish(context, file) }
+        return media.entry(file.name) ?: throw IllegalStateException("photo written but not readable")
     }
 
     override fun startRecording(): Boolean {
@@ -207,13 +156,6 @@ class CameraNodeBackend(
         if (loopJob != null) throw IllegalStateException("循环录像进行中，先停止循环录像")
         if (NodeState.recording.value && controller.isRecording) return true
         stopInterval()
-        // Pre-record promotion: freeze the rolling buffer and keep its finished
-        // segments; they get merged in front of the main clip when recording stops.
-        val buffered = parkPrerec()
-        if (buffered.isNotEmpty()) {
-            prerecPromoted = buffered
-            resumePrerecAfter = true
-        }
         val file = media.newVideoFile()
         controller.startRecording(file)
         recordingFile = file
@@ -232,33 +174,14 @@ class CameraNodeBackend(
         NodeState.recordingSaving.value = true
         try {
             val duration = controller.stopRecording()
-            var file = recordingFile ?: return null
+            val file = recordingFile ?: return null
             recordingFile = null
             recordingStartedAt = 0L
-            // Merge the promoted pre-record buffer in front of the main clip.
-            val buffered = prerecPromoted
-            prerecPromoted = emptyList()
-            if (buffered.isNotEmpty()) {
-                val merged = media.newVideoFile()
-                if (Mp4Concat.concat(buffered + file, merged)) {
-                    media.delete(file.name)
-                    file = merged
-                } else {
-                    // Merge failed: keep the main clip, drop the buffer, say so.
-                    NodeState.notice.value = "预录合并失败，已保留主片段"
-                }
-                buffered.forEach { runCatching { media.delete(it.name) } }
-            }
             media.refresh()
-            // entry() reads the real container duration, which already includes the
-            // merged buffer — no estimated extraMs double-counting.
             val entry = media.entry(file.name) ?: return null
             // Clips can be large; copy into the gallery off the request path.
-            val publishFile = file
-            publishExecutor.execute { runCatching { GalleryPublisher.publish(context, publishFile) } }
-            if (resumePrerecAfter && settingsCache.prerecOn) startPrerec()   // back to standby
-            resumePrerecAfter = false
-            return if (entry.durationMs > 0) entry else entry.copy(durationMs = duration)
+            publishExecutor.execute { runCatching { GalleryPublisher.publish(context, file) } }
+            return entry.copy(durationMs = if (entry.durationMs > 0) entry.durationMs else duration)
         } finally {
             NodeState.recordingSaving.value = false
         }
@@ -311,18 +234,9 @@ class CameraNodeBackend(
     override fun settings(): NodeSettings = settingsCache
 
     override fun updateSettings(settings: NodeSettings) {
-        val old = settingsCache
         settingsCache = settings.sanitized()
         prefs.saveSettings(settingsCache)
         camera?.applySettings(settingsCache)
-        // Pre-record switch takes effect immediately, no app restart needed.
-        if (settingsCache.prerecOn && !old.prerecOn) {
-            val ok = startPrerec()
-            android.util.Log.i("RCam-Prerec", "switch on -> startPrerec=$ok recording=${camera?.isRecording} loop=${loopJob != null}")
-        } else if (!settingsCache.prerecOn && old.prerecOn) {
-            stopPrerec()
-            clearPrerecFiles()
-        }
     }
 
     // ---------------------------------------------------------------- remote camera controls
@@ -377,13 +291,6 @@ class CameraNodeBackend(
     override fun startInterval(sec: Int): Boolean {
         val period = sec.coerceIn(2, 3600)
         stopInterval()
-        // Time-lapse needs the stills pipeline; the pre-record buffer owns the
-        // encoder while idle, so park it (and its scratch files) for the run.
-        if (prerecJob != null) {
-            parkPrerec()
-            clearPrerecFiles()
-            resumePrerecAfter = true
-        }
         intervalShots = 0
         NodeState.intervalCount.value = 0
         NodeState.intervalActive.value = true
@@ -408,12 +315,9 @@ class CameraNodeBackend(
     }
 
     override fun stopInterval() {
-        val wasRunning = intervalJob != null
         intervalJob?.cancel(true)
         intervalJob = null
         NodeState.intervalActive.value = false
-        if (wasRunning && resumePrerecAfter && settingsCache.prerecOn) startPrerec()
-        if (wasRunning) resumePrerecAfter = false
     }
 
     // ---------------------------------------------------------------- loop recording (dashcam-style)
@@ -431,12 +335,6 @@ class CameraNodeBackend(
         if (loopJob != null) return true
         val controller = camera ?: return false
         if (controller.isRecording) return false
-        // Loop and pre-record both own the encoder; loop wins while it runs.
-        if (prerecJob != null) {
-            parkPrerec()
-            clearPrerecFiles()
-            resumePrerecAfter = true
-        }
         val segSec = settingsCache.loopSec.coerceAtLeast(10)
         loopFinished = 0
         NodeState.loopSegments.value = 0
@@ -493,80 +391,9 @@ class CameraNodeBackend(
     }
 
     override fun stopLoop() {
-        val wasRunning = loopJob != null
         loopJob?.cancel(true)
         loopJob = null
         NodeState.loopActive.value = false
-        if (wasRunning && resumePrerecAfter && settingsCache.prerecOn) startPrerec()
-        if (wasRunning) resumePrerecAfter = false
-    }
-
-    // ---------------------------------------------------------------- pre-record buffer
-
-    @Volatile
-    private var prerecJob: java.util.concurrent.Future<*>? = null
-
-    /** Buffer segments frozen at shutter press, merged in front of the main clip. */
-    @Volatile
-    private var prerecPromoted: List<File> = emptyList()
-
-    override fun prerecActive(): Boolean = prerecJob != null
-
-    override fun startPrerec(): Boolean {
-        if (prerecJob != null) return true
-        if (!settingsCache.prerecOn) return false
-        val controller = camera ?: return false
-        if (controller.isRecording || loopJob != null) return false
-        // The rolling segment must be shorter than the buffer window so the kept
-        // footage is always >= prerecSec: segSec = max(2, prerecSec / 2), keep 2.
-        val segSec = (settingsCache.prerecSec.coerceIn(5, 30) / 2).coerceAtLeast(2)
-        NodeState.prerecActive.value = true
-        prerecJob = prerecExecutor.submit {
-            try {
-                // First segment binds VideoCapture; every later rollover reuses it
-                // (stopRecording(rebindIdle=false) + startRecording reuse) so the
-                // local preview never blacks out between segments.
-                while (!Thread.currentThread().isInterrupted) {
-                    val file = media.newPrerecFile()
-                    controller.startRecording(file)
-                    val deadline = SystemClock.elapsedRealtime() + segSec * 1000L
-                    while (SystemClock.elapsedRealtime() < deadline) {
-                        Thread.sleep(150)
-                    }
-                    controller.stopRecording(rebindIdle = false)
-                    media.refresh()
-                    // Keep only the newest 2 finished segments; the rolling one is extra.
-                    val files = media.prerecFilesOldestFirst()
-                    files.dropLast(2).forEach { runCatching { media.delete(it.name) } }
-                }
-            } catch (t: Throwable) {
-                android.util.Log.w("RCam-Prerec", "buffer loop died: ${t.javaClass.simpleName}: ${t.message}")
-                if (t !is InterruptedException) {
-                    NodeState.error.value = "预录缓冲中断：${t.message}"
-                }
-            } finally {
-                Thread.interrupted()
-                runCatching {
-                    // Buffer is over: finalize any rolling segment AND return the
-                    // camera to the idle (photo/analysis) binding.
-                    if (controller.isRecording) controller.stopRecording()
-                    else controller.releaseVideoBinding()
-                }
-                NodeState.prerecActive.value = false
-            }
-        }
-        return true
-    }
-
-    override fun stopPrerec() {
-        prerecJob?.cancel(true)
-        prerecJob = null
-        NodeState.prerecActive.value = false
-    }
-
-    /** Drops every buffer segment (used when the feature is switched off). */
-    private fun clearPrerecFiles() {
-        media.prerecFilesOldestFirst().forEach { runCatching { media.delete(it.name) } }
     }
 
     /** Evict oldest LOOP_ segments once they exceed the budget; also honour free space. */

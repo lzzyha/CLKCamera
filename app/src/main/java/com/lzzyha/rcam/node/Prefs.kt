@@ -28,8 +28,6 @@ class Prefs(context: Context) : KeyValueStore {
         intervalSec = sp.getInt("settings.intervalSec", 0),
         loopSec = sp.getInt("settings.loopSec", 0),
         loopMaxMb = sp.getInt("settings.loopMaxMb", 2048),
-        prerecOn = sp.getBoolean("settings.prerecOn", false),
-        prerecSec = sp.getInt("settings.prerecSec", 10),
     ).sanitized()
 
     fun saveSettings(settings: NodeSettings) {
@@ -45,8 +43,6 @@ class Prefs(context: Context) : KeyValueStore {
             .putInt("settings.intervalSec", settings.intervalSec)
             .putInt("settings.loopSec", settings.loopSec)
             .putInt("settings.loopMaxMb", settings.loopMaxMb)
-            .putBoolean("settings.prerecOn", settings.prerecOn)
-            .putInt("settings.prerecSec", settings.prerecSec)
             .apply()
     }
 

@@ -142,12 +142,6 @@ class CameraServerService : LifecycleService() {
 
     fun loopActive(): Boolean = runCatching { backend?.loopActive() == true }.getOrDefault(false)
 
-    fun prerecActive(): Boolean = runCatching { backend?.prerecActive() == true }.getOrDefault(false)
-
-    fun startPrerec(): Boolean = runCatching { backend?.startPrerec() == true }.getOrDefault(false)
-
-    fun stopPrerec() { runCatching { backend?.stopPrerec() } }
-
     // Wi-Fi switches (hotspot ↔ home router) change the address clients must use;
     // republish on any default-network change so the IP line/QR never go stale.
     private var netCallback: android.net.ConnectivityManager.NetworkCallback? = null
@@ -264,9 +258,6 @@ class CameraServerService : LifecycleService() {
                 delay(2500)
                 publishState()
                 updateNotification()
-                // Pre-record standby: give the idle session a moment to settle,
-                // then roll the buffer if the user switched it on.
-                if (prefs.loadSettings().prerecOn) node.startPrerec()
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startup failed", t)

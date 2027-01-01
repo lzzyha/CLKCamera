@@ -49,10 +49,6 @@ data class NodeSettings(
     val loopSec: Int = 0,
     /** Storage budget for loop segments in MB; oldest segments are overwritten past it. */
     val loopMaxMb: Int = 2048,
-    /** Pre-record (dashcam buffer): keep the last [prerecSec] seconds rolling while idle. */
-    val prerecOn: Boolean = false,
-    /** Seconds of footage kept before the shutter press; only meaningful when [prerecOn]. */
-    val prerecSec: Int = 10,
 ) {
     fun sanitized(): NodeSettings = copy(
         photoQuality = photoQuality.coerceIn(50, 100),
@@ -70,7 +66,6 @@ data class NodeSettings(
         intervalSec = intervalSec.coerceIn(0, 3600),
         loopSec = loopSec.coerceIn(0, 3600),
         loopMaxMb = loopMaxMb.coerceIn(256, 32768),
-        prerecSec = prerecSec.coerceIn(5, 30),
     )
 
     fun toJson(): String = Json.obj(
@@ -85,8 +80,6 @@ data class NodeSettings(
         "intervalSec" to intervalSec,
         "loopSec" to loopSec,
         "loopMaxMb" to loopMaxMb,
-        "prerecOn" to prerecOn,
-        "prerecSec" to prerecSec,
     )
 }
 
@@ -105,8 +98,6 @@ data class StatusInfo(
     val loopSegments: Int = 0,
     /** Seconds per loop segment, 0 when loop is off. */
     val loopSec: Int = 0,
-    /** True while the pre-record buffer is rolling (idle dashcam standby). */
-    val prerecActive: Boolean = false,
     /**
      * False while the HAL cannot feed the remote JPEG stream (this device pauses it during
      * recording). The web UI shows a notice instead of pretending the still frame is live.
@@ -195,14 +186,6 @@ interface NodeBackend {
     fun stopLoop() {}
     fun loopActive(): Boolean = false
     fun loopSegments(): Int = 0
-
-    /**
-     * Pre-record buffer: short rolling segments kept while idle; pressing the video
-     * shutter promotes the buffered footage into the clip. No-op when disabled.
-     */
-    fun startPrerec(): Boolean = false
-    fun stopPrerec() {}
-    fun prerecActive(): Boolean = false
 
     fun pairingQr(): String
     fun hotspotState(): HotspotState
