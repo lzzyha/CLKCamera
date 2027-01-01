@@ -42,7 +42,8 @@ import java.io.File
 
 /**
  * Two screens in one activity:
- *  - viewfinder: what a normal camera app shows (shutter, record, lens swap, torch, gallery)
+ *  - viewfinder: iPhone-style capture UI (one shutter, swipeable 延时/视频/照片 mode strip,
+ *    vertical zoom pills on the right, torch, gallery)
  *  - remote: pairing code plus the QR codes the phone scans (mini program / Safari / hotspot)
  */
 class MainActivity : ComponentActivity() {
@@ -56,16 +57,21 @@ class MainActivity : ComponentActivity() {
     private lateinit var recBadge: TextView
     private lateinit var shutter: FrameLayout
     private lateinit var shutterGlyph: GlyphView
-    private lateinit var recordButton: FrameLayout
-    private lateinit var recordGlyph: GlyphView
     private lateinit var shutterLabel: TextView
-    private lateinit var recordLabel: TextView
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
     private lateinit var flashView: View
     private var lastPhotoTick = 0
     private lateinit var zoomRow: LinearLayout
+
+    // iPhone-style capture mode: one shutter, swipeable mode strip above it.
+    private enum class CaptureMode { PHOTO, VIDEO, TIMELAPSE }
+    private var captureMode = CaptureMode.PHOTO
+    private lateinit var modeStrip: LinearLayout
+    private val modeViews = ArrayList<TextView>()
+    private val modeLabels = listOf("延时", "视频", "照片")
+    private val modeValues = listOf(CaptureMode.TIMELAPSE, CaptureMode.VIDEO, CaptureMode.PHOTO)
 
     // tap-to-focus / exposure overlay (control layer, glass only here — never on the preview)
     private lateinit var focusRing: FocusRingView
@@ -162,9 +168,13 @@ class MainActivity : ComponentActivity() {
         }
         maybeAskGallery()
         if (prefs.levelOn()) startLevelSensor()
-        // Resume interval shooting if it was configured on (survives activity restarts).
+        // Resume time-lapse shooting if it was running before (survives activity restarts).
         val interval = prefs.loadSettings().intervalSec
-        if (interval > 0 && intervalJob == null) startInterval(interval)
+        if (interval > 0 && intervalJob == null) {
+            captureMode = CaptureMode.TIMELAPSE
+            startInterval(interval)
+        }
+        if (::modeStrip.isInitialized) { refreshModeStrip(); refreshShutterForMode() }
     }
 
     /** One-time ask so the web album can list every photo on the phone, not just our shots. */
@@ -282,7 +292,7 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(12), dp(4), dp(12), dp(4))
             visibility = View.GONE
             isClickable = true
-            setOnClickListener { stopInterval() }   // tap the badge to stop
+            setOnClickListener { stopInterval(); refreshShutterForMode() }   // tap the badge to stop
         }
         layer.addView(
             intervalBadge,
@@ -394,19 +404,11 @@ class MainActivity : ComponentActivity() {
         ).apply { topMargin = dp(22) }
         layer.addView(recBadge, badgeParams)
 
-        // Landscape layout for the 682x422 cover panel: shutter + record live in a vertical
-        // column on the right edge (like a handheld camera's thumb controls). Bottom-left row:
-        // gallery thumb, then the zoom pills centered in the space to its right, lens swap last.
-        val leftPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(UiToken.S5), dp(UiToken.S3), dp(UiToken.S6), dp(UiToken.S4))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
-            )
-        }
+        // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
+        // on the right edge; bottom band = gallery thumb (left), swipeable mode strip
+        // (延时/视频/照片) above one unified shutter (center).
         zoomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
@@ -448,92 +450,118 @@ class MainActivity : ComponentActivity() {
         })
         thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(52), dp(52)))
 
-        val leftRow = LinearLayout(this).apply {
+        // Bottom band with a scrim so the mode strip stays readable on bright scenes.
+        val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(UiToken.S5), dp(UiToken.S2), dp(UiToken.S6), dp(UiToken.S3))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
+            )
         }
-        leftRow.addView(thumbStack, LinearLayout.LayoutParams(dp(66), dp(64)))
-        // Zoom pills fill the blank space to the right of the gallery thumb and center there.
-        // The lens-swap button was removed: this is a fixed rear-lens action camera.
-        leftRow.addView(zoomRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            leftMargin = dp(UiToken.S2); rightMargin = dp(UiToken.S2)
-        })
-        leftPanel.addView(leftRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-        ))
-        layer.addView(
-            leftPanel,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START,
-            ),
-        )
+        bottomPanel.addView(thumbStack, LinearLayout.LayoutParams(dp(66), dp(64)))
 
-        fun label(text: String): TextView = text(text, 12f, false, Gravity.CENTER).apply {
-            setTextColor(0xF2FFFFFF.toInt())
-            letterSpacing = 0.1f
-            setShadowLayer(6f, 0f, 1f, 0x99000000.toInt())
+        // Mode strip: swipe horizontally or tap a label. Order matches iPhone muscle
+        // memory: 延时 — 视频 — 照片, photo selected by default.
+        // The labels are clickable children, so a plain OnTouchListener on the strip
+        // would never see MOVE (the children eat DOWN first). Intercept horizontal
+        // drags here instead: once the finger travels past touch slop we steal the
+        // gesture and step to the neighbouring mode; short taps still reach the labels.
+        modeStrip = object : LinearLayout(this) {
+            private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+            private var downX = 0f
+            private var swiped = false
+            override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> { downX = ev.x; swiped = false }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        if (!swiped && kotlin.math.abs(ev.x - downX) > slop * 2) {
+                            swiped = true
+                            val idx = modeValues.indexOf(captureMode)
+                            // Swipe left reveals the mode to the right; swipe right, to the left.
+                            val next = if (ev.x < downX) (idx + 1).coerceAtMost(modeValues.lastIndex)
+                                       else (idx - 1).coerceAtLeast(0)
+                            if (next != idx) selectMode(modeValues[next])
+                            return true
+                        }
+                    }
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+            override fun onTouchEvent(ev: android.view.MotionEvent): Boolean = true
+        }.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        for (i in modeLabels.indices) {
+            val tv = text(modeLabels[i], 13f, true, Gravity.CENTER).apply {
+                includeFontPadding = false
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                isClickable = true
+                setOnClickListener { selectMode(modeValues[i]) }
+            }
+            modeViews.add(tv)
+            modeStrip.addView(tv, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
         }
 
         shutterGlyph = GlyphView(this).apply { kind = GlyphView.Kind.SHUTTER; tint = Color.WHITE }
         shutter = FrameLayout(this).apply {
             background = ovalBg(0x14FFFFFF)
-            setOnClickListener { capturePhoto() }
+            setOnClickListener { onShutterTap() }
             isClickable = true
             applyRipple(this)
         }
-        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER))
-        shutterLabel = label("拍照")
+        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
+        shutterLabel = text("", 12f, false, Gravity.CENTER).apply {
+            setTextColor(0xF2FFFFFF.toInt())
+            letterSpacing = 0.1f
+            setShadowLayer(6f, 0f, 1f, 0x99000000.toInt())
+        }
         val shutterColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(shutter, LinearLayout.LayoutParams(dp(88), dp(88)))
-            addView(shutterLabel, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(9) })
-        }
-
-        recordGlyph = GlyphView(this).apply { kind = GlyphView.Kind.RECORD; tint = UiToken.REC }
-        recordButton = FrameLayout(this).apply {
-            background = ovalBg(UiToken.GLASS, 1, 0x66FFFFFF)
-            setOnClickListener { toggleRecording() }
-            isClickable = true
-            applyRipple(this)
-        }
-        recordButton.addView(recordGlyph, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
-        recordLabel = label("录像")
-        val recordColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(recordButton, LinearLayout.LayoutParams(dp(88), dp(88)))
-            addView(recordLabel, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(9) })
-        }
-
-        // Right edge: shutter on top, record below, each with its caption.
-        val rightPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(UiToken.S6), dp(UiToken.S3), dp(UiToken.S4), dp(UiToken.S3))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.RIGHT_LEFT,
-                intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
-            )
-            addView(shutterColumn, LinearLayout.LayoutParams(
+            addView(modeStrip, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
-            addView(recordColumn, LinearLayout.LayoutParams(
+            addView(shutter, LinearLayout.LayoutParams(dp(68), dp(68)).apply { topMargin = dp(4) })
+            addView(shutterLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) })
+            ).apply { topMargin = dp(2) })
+        }
+        // Center the shutter column in the space right of the gallery thumb.
+        val centerHolder = FrameLayout(this)
+        centerHolder.addView(shutterColumn, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
+        bottomPanel.addView(centerHolder, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        layer.addView(
+            bottomPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            ),
+        )
+
+        // Right edge: zoom pills stacked vertically, clear of the top bar and bottom band.
+        val zoomPanel = FrameLayout(this).apply {
+            setPadding(dp(UiToken.S2), 0, dp(UiToken.S3), 0)
+            addView(zoomRow, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            ))
         }
         layer.addView(
-            rightPanel,
+            zoomPanel,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.CENTER_VERTICAL,
             ),
         )
+        refreshModeStrip()
+        refreshShutterForMode()
         return layer
     }
 
@@ -611,7 +639,7 @@ class MainActivity : ComponentActivity() {
                 // id = zoom value; tag is used below as the highlight-state cache.
                 chip.id = (value * 1000f).toInt()
                 zoomRow.addView(chip, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                    leftMargin = dp(4); rightMargin = dp(4)
+                    topMargin = dp(4); bottomMargin = dp(4)
                 })
             }
         }
@@ -631,6 +659,81 @@ class MainActivity : ComponentActivity() {
 
     private fun formatZoom(value: Float): String =
         if (value == value.toInt().toFloat()) "${value.toInt()}x" else String.format(java.util.Locale.US, "%.1fx", value)
+
+    // ---------------------------------------------------------------- capture mode (iPhone-style)
+
+    private fun selectMode(mode: CaptureMode) {
+        if (mode == captureMode) { refreshModeStrip(); return }
+        if (NodeState.recording.value || NodeState.recordingSaving.value) {
+            toast("录制中，先停止再切换模式")
+            return
+        }
+        if (captureMode == CaptureMode.TIMELAPSE && intervalJob != null) stopInterval()
+        captureMode = mode
+        refreshModeStrip()
+        refreshShutterForMode()
+    }
+
+    /** Selected mode = amber text (iPhone convention); the rest stay dim white. */
+    private fun refreshModeStrip() {
+        val locked = NodeState.recording.value || NodeState.recordingSaving.value
+        for (i in modeViews.indices) {
+            val selected = modeValues[i] == captureMode
+            modeViews[i].setTextColor(if (selected) UiToken.ACCENT else UiToken.TEXT_LO)
+            modeViews[i].alpha = if (locked && !selected) 0.35f else 1f
+        }
+    }
+
+    /** One shutter, three faces: white photo ring / red video dot / amber time-lapse ring. */
+    private fun refreshShutterForMode() {
+        val recording = NodeState.recording.value
+        val tlRunning = captureMode == CaptureMode.TIMELAPSE && intervalJob != null
+        when {
+            recording -> {
+                shutterGlyph.kind = GlyphView.Kind.STOP
+                shutterGlyph.tint = Color.WHITE
+                shutter.background = ovalBg(UiToken.REC_SOLID, 0, 0x66FFFFFF)
+                shutterLabel.text = "停止"
+            }
+            captureMode == CaptureMode.VIDEO -> {
+                shutterGlyph.kind = GlyphView.Kind.RECORD
+                shutterGlyph.tint = UiToken.REC
+                shutter.background = ovalBg(0x14FFFFFF)
+                shutterLabel.text = ""
+            }
+            captureMode == CaptureMode.TIMELAPSE -> {
+                shutterGlyph.kind = if (tlRunning) GlyphView.Kind.STOP else GlyphView.Kind.SHUTTER
+                shutterGlyph.tint = if (tlRunning) Color.WHITE else UiToken.ACCENT
+                shutter.background = ovalBg(if (tlRunning) UiToken.REC_SOLID else 0x14FFFFFF, if (tlRunning) 0 else 1, 0x66FFFFFF)
+                shutterLabel.text = if (tlRunning) "停止" else "开始"
+            }
+            else -> {
+                shutterGlyph.kind = GlyphView.Kind.SHUTTER
+                shutterGlyph.tint = Color.WHITE
+                shutter.background = ovalBg(0x14FFFFFF)
+                shutterLabel.text = ""
+            }
+        }
+        refreshModeStrip()
+    }
+
+    private fun onShutterTap() {
+        when {
+            NodeState.recording.value -> toggleRecording()
+            captureMode == CaptureMode.VIDEO -> toggleRecording()
+            captureMode == CaptureMode.TIMELAPSE -> {
+                if (intervalJob != null) {
+                    stopInterval()
+                    refreshShutterForMode()
+                } else {
+                    val sec = prefs.loadSettings().intervalSec.takeIf { it > 0 } ?: 5
+                    startInterval(sec)
+                    refreshShutterForMode()
+                }
+            }
+            else -> capturePhoto()
+        }
+    }
 
     // ---------------------------------------------------------------- focus / EV overlay
 
@@ -913,10 +1016,10 @@ class MainActivity : ComponentActivity() {
             if (it.toBoolean()) startLevelSensor() else stopLevelSensor()
         })
         settingsSheet.addView(space(UiToken.S2))
-        settingsSheet.addView(optionRow("间隔拍", listOf("0" to "关", "2" to "2s", "5" to "5s", "10" to "10s", "30" to "30s"), s.intervalSec.toString()) {
+        settingsSheet.addView(optionRow("延时间隔", listOf("2" to "2s", "5" to "5s", "10" to "10s", "30" to "30s"), s.intervalSec.coerceAtLeast(2).toString()) {
             val sec = it.toInt()
             service?.updateSettings(s.copy(intervalSec = sec))
-            if (sec > 0) startInterval(sec) else stopInterval()
+            if (intervalJob != null) startInterval(sec)   // re-arm with the new period
         })
         settingsSheet.addView(space(UiToken.S3))
         settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
@@ -965,7 +1068,7 @@ class MainActivity : ComponentActivity() {
         stopInterval()
         intervalCount = 0
         intervalBadge.visibility = View.VISIBLE
-        intervalBadge.text = "间隔拍 ${sec}s · 0 张 · 点按停止"
+        intervalBadge.text = "延时 ${sec}s · 0 张 · 点按停止"
         intervalJob = lifecycleScope.launch {
             while (true) {
                 kotlinx.coroutines.delay(sec * 1000L)
@@ -975,7 +1078,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (entry != null) {
                     intervalCount++
-                    intervalBadge.text = "间隔拍 ${sec}s · $intervalCount 张 · 点按停止"
+                    intervalBadge.text = "延时 ${sec}s · $intervalCount 张 · 点按停止"
                     refreshThumb()
                 }
             }
@@ -1205,15 +1308,12 @@ class MainActivity : ComponentActivity() {
         val saving = NodeState.recordingSaving.value
 
         recBadge.visibility = if (recording) View.VISIBLE else View.GONE
-        recordGlyph.kind = if (recording) GlyphView.Kind.STOP else GlyphView.Kind.RECORD
-        recordGlyph.tint = if (recording) Color.WHITE else UiToken.REC
-        recordButton.background = ovalBg(if (recording) UiToken.REC_SOLID else UiToken.GLASS, if (recording) 0 else 1, 0x66FFFFFF)
-        recordLabel.text = if (recording) "停止" else "录像"
+        // One unified shutter: its face follows recording state (also covers web/BLE-
+        // started recordings, which flip NodeState.recording without a local tap).
+        refreshShutterForMode()
         // Dim only while the clip is being finalized; taps are ignored in that window.
-        recordButton.alpha = if (saving) 0.45f else 1f
         shutter.alpha = if (saving) 0.45f else 1f
         shutterLabel.alpha = if (saving) 0.45f else 1f
-        recordLabel.alpha = if (saving) 0.45f else 1f
 
         if (recording) {
             if (!recTicking) {
@@ -1383,11 +1483,12 @@ class MainActivity : ComponentActivity() {
         shutter.animate().scaleX(1f).scaleY(1f).setDuration(240)
             .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
 
-        // A short "拍照中" is more legible than a bare flash when you're across the room.
+        // A short "已拍照" is more legible than a bare flash when you're across the room.
+        // Restore via refreshShutterForMode so video/time-lapse faces stay correct.
         shutterLabel.text = "已拍照"
         lifecycleScope.launch {
             kotlinx.coroutines.delay(1200)
-            shutterLabel.text = "拍照"
+            refreshShutterForMode()
         }
     }
 
