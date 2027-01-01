@@ -583,38 +583,46 @@ class CameraController(
             com.lzzyha.rcam.node.NodeState.notice.value =
                 "当前镜头最高 ${qualityLabel(requested)}，已按上限录制"
         }
-        val recorder = Recorder.Builder()
-            .setQualitySelector(
-                QualitySelector.from(requested, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
-            )
-            .setExecutor(videoExecutor)
-            .build()
-        val videoBuilder = VideoCapture.Builder(recorder)
-        // The HAL's standard fps table tops out at 30 on both logical lenses; a fixed
-        // [60,60] request fails stream negotiation and silently drops the quality to
-        // HD. Ask for a flexible [30,60] range instead: the HAL picks its best standard
-        // range (30) and the negotiated quality is preserved.
-        runCatching {
-            videoBuilder.setTargetFrameRate(
-                android.util.Range(30, settings.videoFps.coerceAtLeast(30)),
-            )
+        // Segment rollover (pre-record buffer): reuse the bound VideoCapture instead of
+        // building and rebinding a new one every few seconds — each rebind blacks out
+        // the local preview for a moment. Quality/fps cannot change between segments
+        // because applySettings skips rebinding while recording, so reuse is faithful.
+        val reuse = videoCapture
+        val video = if (reuse != null) reuse else {
+            val recorder = Recorder.Builder()
+                .setQualitySelector(
+                    QualitySelector.from(requested, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)),
+                )
+                .setExecutor(videoExecutor)
+                .build()
+            val videoBuilder = VideoCapture.Builder(recorder)
+            // The HAL's standard fps table tops out at 30 on both logical lenses; a fixed
+            // [60,60] request fails stream negotiation and silently drops the quality to
+            // HD. Ask for a flexible [30,60] range instead: the HAL picks its best standard
+            // range (30) and the negotiated quality is preserved.
+            runCatching {
+                videoBuilder.setTargetFrameRate(
+                    android.util.Range(30, settings.videoFps.coerceAtLeast(30)),
+                )
+            }
+            videoBuilder.build().also { it.targetRotation = captureRotation() }
         }
-        val video = videoBuilder.build()
-        video.targetRotation = captureRotation()
-        android.util.Log.i("RCam-Camera", "record targetRotation=${video.targetRotation}, sensor=${orientation.sensorDegrees}")
+        android.util.Log.i("RCam-Camera", "record targetRotation=${video.targetRotation}, sensor=${orientation.sensorDegrees} reuse=${reuse != null}")
 
-        // Swap ImageAnalysis/ImageCapture for VideoCapture; the local preview keeps running.
-        // Measured on this HAL (V2256A, cam0/cam1): adding any ImageAnalysis stream next to
-        // VideoCapture binds successfully but delivers ZERO analyzed frames — at 960/640/480
-        // wide, with or without Preview. Dropping Preview did not help either, and the
-        // 3-stream variant aborted a clip. So the remote JPEG/MJPEG preview legitimately
-        // pauses while recording; [remotePreviewLive] tells the web UI to say so instead of
-        // silently showing a stale frame.
-        onMain {
-            val uses = ArrayList<UseCase>()
-            ensurePreview()?.let { uses.add(it) }
-            uses.add(video)
-            bindLocked(cameraProvider, uses, force = false)
+        if (reuse == null) {
+            // Swap ImageAnalysis/ImageCapture for VideoCapture; the local preview keeps running.
+            // Measured on this HAL (V2256A, cam0/cam1): adding any ImageAnalysis stream next to
+            // VideoCapture binds successfully but delivers ZERO analyzed frames — at 960/640/480
+            // wide, with or without Preview. Dropping Preview did not help either, and the
+            // 3-stream variant aborted a clip. So the remote JPEG/MJPEG preview legitimately
+            // pauses while recording; [remotePreviewLive] tells the web UI to say so instead of
+            // silently showing a stale frame.
+            onMain {
+                val uses = ArrayList<UseCase>()
+                ensurePreview()?.let { uses.add(it) }
+                uses.add(video)
+                bindLocked(cameraProvider, uses, force = false)
+            }
         }
         remotePreviewLive = false
         videoCapture = video
@@ -634,7 +642,18 @@ class CameraController(
         isRecording = true
     }
 
-    fun stopRecording(): Long = onCamera {
+    /**
+     * Drops a VideoCapture left bound by stopRecording(rebindIdle=false) and returns
+     * to the idle (photo/analysis) binding. Called when the pre-record buffer ends
+     * between segments; no-op when nothing is left bound.
+     */
+    fun releaseVideoBinding() = onCamera {
+        if (isRecording || videoCapture == null) return@onCamera
+        videoCapture = null
+        bindIdleInternal(force = false, fromStop = true)
+    }
+
+    fun stopRecording(rebindIdle: Boolean = true): Long = onCamera {
         val current = recording ?: throw IllegalStateException("not recording")
         isSaving = true
         val t0 = SystemClock.elapsedRealtime()
@@ -650,10 +669,13 @@ class CameraController(
             val duration = stoppedAt - recordingStartedAt
             isRecording = false
             recording = null
-            videoCapture = null
+            // Keep the VideoCapture use case bound when the caller rolls straight into
+            // the next recording (pre-record segments): rebinding to idle and back
+            // blacks out the local preview for a moment on every segment switch.
+            if (rebindIdle) videoCapture = null
             remotePreviewLive = true
             finalizeLatch.set(null)
-            bindIdleInternal(force = false, fromStop = true)
+            if (rebindIdle) bindIdleInternal(force = false, fromStop = true)
             android.util.Log.i(
                 "RCam-Camera",
                 "record stop: stop()=${stoppedAt - t0}ms, rebind=${SystemClock.elapsedRealtime() - stoppedAt}ms",

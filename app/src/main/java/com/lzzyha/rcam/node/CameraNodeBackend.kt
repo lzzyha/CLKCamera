@@ -523,6 +523,9 @@ class CameraNodeBackend(
         NodeState.prerecActive.value = true
         prerecJob = prerecExecutor.submit {
             try {
+                // First segment binds VideoCapture; every later rollover reuses it
+                // (stopRecording(rebindIdle=false) + startRecording reuse) so the
+                // local preview never blacks out between segments.
                 while (!Thread.currentThread().isInterrupted) {
                     val file = media.newPrerecFile()
                     controller.startRecording(file)
@@ -530,7 +533,7 @@ class CameraNodeBackend(
                     while (SystemClock.elapsedRealtime() < deadline) {
                         Thread.sleep(150)
                     }
-                    controller.stopRecording()
+                    controller.stopRecording(rebindIdle = false)
                     media.refresh()
                     // Keep only the newest 2 finished segments; the rolling one is extra.
                     val files = media.prerecFilesOldestFirst()
@@ -544,7 +547,10 @@ class CameraNodeBackend(
             } finally {
                 Thread.interrupted()
                 runCatching {
+                    // Buffer is over: finalize any rolling segment AND return the
+                    // camera to the idle (photo/analysis) binding.
                     if (controller.isRecording) controller.stopRecording()
+                    else controller.releaseVideoBinding()
                 }
                 NodeState.prerecActive.value = false
             }
