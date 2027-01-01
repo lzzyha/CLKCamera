@@ -698,6 +698,19 @@ class MainActivity : ComponentActivity() {
                 Gravity.START or Gravity.BOTTOM,
             ).apply { leftMargin = dp(10); bottomMargin = dp(6) },
         )
+        // Vertical center must match the mode strip's centerline (user request).
+        // The strip bottom sits at band paddingBottom(2) + strip bottomMargin(0);
+        // measure both after layout and shift the row by the center delta.
+        fun alignBattery() {
+            if (batteryRow.height == 0 || modeStrip.height == 0) return
+            val stripRect = android.graphics.Rect(0, 0, modeStrip.width, modeStrip.height)
+            layer.offsetDescendantRectToMyCoords(modeStrip, stripRect)
+            val rowRect = android.graphics.Rect(0, 0, batteryRow.width, batteryRow.height)
+            layer.offsetDescendantRectToMyCoords(batteryRow, rowRect)
+            batteryRow.translationY = (stripRect.centerY() - rowRect.centerY()).toFloat()
+        }
+        bottomPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignBattery() }
+        batteryRow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignBattery() }
         refreshBattery()
         refreshModeStrip()
         refreshShutterForMode()
