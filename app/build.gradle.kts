@@ -8,7 +8,10 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.lzzyha.rcam"
+        // Shipping identity. The vivo HAL gates the ultra-wide physical stream on the
+        // caller package name, so the app ships as com.vivo.camera2pd (see the flavor
+        // block below and docs/交接.md §8). The Kotlin namespace stays com.lzzyha.rcam.
+        applicationId = "com.vivo.camera2pd"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
@@ -22,23 +25,30 @@ android {
         }
     }
 
-    // Diagnostic-only flavors: same code, different applicationId, used to test whether
-    // the vivo HAL gates the ultra-wide physical stream purely on the caller package name.
-    // Install side-by-side; the main app (com.lzzyha.rcam) is untouched.
+    // Identity flavors: identical code, different applicationId.
+    //
+    // ★ spoofpd is the SHIPPING identity (user decision, 2027-01-01). The vivo camera HAL
+    // gates the ultra-wide physical stream on the caller package name: under
+    // com.lzzyha.rcam every 0.6x frame is painted black (avgY=0, U/V pinned at 128), while
+    // com.vivo.camera2pd — HAL appType=17 whitelist, not preinstalled on this device — gets
+    // a real picture from the very same request. Evidence: docs/交接.md §8.
+    //
+    // `plain` is kept ONLY as an A/B control for that gate; it is not a shipping build.
+    // Android Studio / `assembleDebug` pick the first declared flavor, so spoofpd is first.
     flavorDimensions += "identity"
     productFlavors {
-        create("plain") {
-            dimension = "identity"
-            applicationId = "com.lzzyha.rcam"
-        }
-        // com.vivo.camera2pd is in the HAL appType whitelist (appType=17) and is NOT
-        // installed on this device, so installing under this id cannot clash with or
-        // replace a real system app.
         create("spoofpd") {
             dimension = "identity"
             applicationId = "com.vivo.camera2pd"
-            versionNameSuffix = "-spoofpd"
+            isDefault = true
         }
+        // Control group: ultra-wide is black under this id. Do not ship it.
+        create("plain") {
+            dimension = "identity"
+            applicationId = "com.lzzyha.rcam"
+            versionNameSuffix = "-plain"
+        }
+        // Unverified alternate whitelist id, kept for future A/B tests.
         create("spoofeng") {
             dimension = "identity"
             applicationId = "com.iqoo.engineermode"
@@ -47,6 +57,16 @@ android {
         // NOTE: test.com.vivo.yzz.cameratestforapi2 (also appType=17) was tried and
         // REJECTED by vivo's security guard: am start fails with "unknown error code 102"
         // even after pm enable. com.vivo.camera2pd above is the verified working id.
+    }
+
+    // Only the shipping identity is built by default. `assembleDebug` / `installDebug`
+    // are aggregate tasks: without this guard they would also build AND install the
+    // `plain` control build, whose 0.6x is black — a silent footgun on the device.
+    // Opt in to the A/B identities explicitly:
+    //     gradle :app:assemblePlainDebug -PclkAbFlavors=true
+    androidComponents {
+        beforeVariants(selector().withFlavor("identity" to "plain")) { it.enable = project.hasProperty("clkAbFlavors") }
+        beforeVariants(selector().withFlavor("identity" to "spoofeng")) { it.enable = project.hasProperty("clkAbFlavors") }
     }
 
     compileOptions {

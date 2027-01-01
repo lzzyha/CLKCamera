@@ -11,7 +11,9 @@ build -> install cycle stays one command.
 Usage:
     python tools/vivo_install.py <apk> [--package com.example.app]
 
-Defaults to app/build/outputs/apk/debug/app-debug.apk of this module.
+Defaults to the shipping spoofpd build:
+    app/build/outputs/apk/spoofpd/debug/app-spoofpd-debug.apk
+(applicationId com.vivo.camera2pd — the only identity whose 0.6x ultra-wide works).
 """
 
 from __future__ import annotations
@@ -26,7 +28,10 @@ import time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_APK = os.path.join(HERE, "..", "app", "build", "outputs", "apk", "debug", "app-debug.apk")
+DEFAULT_APK = os.path.join(
+    HERE, "..", "app", "build", "outputs", "apk", "spoofpd", "debug", "app-spoofpd-debug.apk"
+)
+DEFAULT_PACKAGE = "com.vivo.camera2pd"
 DEFAULT_ADB_CANDIDATES = [
     r"D:\01_Doubao\RemoteCamera\_toolchain\android-sdk\platform-tools\adb.exe",  # CLICK-MB
     r"E:\03_Click_XUAN\toolchain\android-sdk\platform-tools\adb.exe",  # SHCLZD000645L
@@ -129,7 +134,7 @@ def last_update_time(adb: str, package: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("apk", nargs="?", default=DEFAULT_APK)
-    parser.add_argument("--package", default=None, help="package name, used to verify lastUpdateTime")
+    parser.add_argument("--package", default=DEFAULT_PACKAGE, help="package name, used to verify lastUpdateTime")
     parser.add_argument("--timeout", type=int, default=300, help="seconds to wait for the install")
     args = parser.parse_args()
 

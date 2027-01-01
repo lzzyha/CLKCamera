@@ -305,9 +305,23 @@ class CameraController(
     private fun cameraInfos(): List<CameraInfo> =
         runCatching { provider?.availableCameraInfos ?: emptyList() }.getOrDefault(emptyList())
 
-    /** Index of the lens that last produced real frames, so a restart opens straight onto it. */
-    private fun savedLensIndex(size: Int): Int =
-        runCatching { prefs.getInt(KEY_GOOD_LENS, 0) }.getOrDefault(0).let { if (size == 0) 0 else it.mod(size) }
+    /**
+     * Index of the lens that last produced real frames, so a restart opens straight onto it.
+     * With no memory yet (fresh install, or a new applicationId whose prefs are empty) start
+     * on the last back camera: on this folded unit that is logical id 1, the lens that
+     * actually sees light and offers 0.6x. Index 0 is the main sensor that returns black.
+     * `skipIfDark` still corrects the choice on any other device.
+     */
+    private fun savedLensIndex(size: Int): Int {
+        if (size == 0) return 0
+        val remembered = runCatching { prefs.getInt(KEY_GOOD_LENS, -1) }.getOrDefault(-1)
+        if (remembered >= 0) return remembered.mod(size)
+        val list = cameraInfos()
+        for (i in list.indices.reversed()) {
+            if (facing(list[i]) == CameraSelector.LENS_FACING_BACK) return i
+        }
+        return size - 1
+    }
 
     private fun rememberLens(index: Int) {
         if (runCatching { prefs.getInt(KEY_GOOD_LENS, -1) }.getOrDefault(-1) == index) return

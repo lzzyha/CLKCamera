@@ -28,7 +28,14 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-DEFAULT_ADB = r"E:\03_Click_XUAN\toolchain\android-sdk\platform-tools\adb.exe"
+DEFAULT_ADB_CANDIDATES = [
+    r"D:\01_Doubao\RemoteCamera\_toolchain\android-sdk\platform-tools\adb.exe",  # CLICK-MB
+    r"E:\03_Click_XUAN\toolchain\android-sdk\platform-tools\adb.exe",  # SHCLZD000645L
+]
+# Shipping identity (spoofpd flavor). The Kotlin namespace is still com.lzzyha.rcam,
+# so the activity component is <applicationId>/<namespace>.ui.MainActivity.
+PKG = "com.vivo.camera2pd"
+ACT = "com.vivo.camera2pd/com.lzzyha.rcam.ui.MainActivity"
 COVER = "1"
 WHITELIST_KEYS = ("fold_adaptive_screen_app_list", "fold_adaptive_app_not_in_lab")
 RUN_TEXT = "运行漏洞利用"
@@ -37,7 +44,10 @@ ROOTED_TEXT = "已提权"
 
 
 def pick_adb() -> str:
-    return DEFAULT_ADB if os.path.exists(DEFAULT_ADB) else "adb"
+    for candidate in DEFAULT_ADB_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    return "adb"
 
 
 def adb(adb_path: str, *args: str, timeout: int = 30, stdin_text: str | None = None) -> str:
@@ -119,12 +129,12 @@ def wake_cover(adb_path: str) -> int:
     adb(adb_path, "shell", "input -d %s keyevent KEYCODE_WAKEUP" % COVER)
     adb(adb_path, "shell", "wm dismiss-keyguard")
     adb(adb_path, "shell", "am force-stop com.superxflip.camera")
-    adb(adb_path, "shell", "am force-stop com.lzzyha.rcam")
-    adb(adb_path, "shell", "am start --display 1 -n com.lzzyha.rcam/.ui.MainActivity")
+    adb(adb_path, "shell", "am force-stop %s" % PKG)
+    adb(adb_path, "shell", "am start --display 1 -n %s" % ACT)
     time.sleep(4)
     focus = adb(adb_path, "shell", "dumpsys activity activities | grep topResumedActivity | head -1")
     print(focus.strip())
-    return 0 if "com.lzzyha.rcam" in focus else 1
+    return 0 if PKG in focus else 1
 
 
 def main() -> int:
