@@ -1261,10 +1261,17 @@ class MainActivity : ComponentActivity() {
                 isClickable = true
                 setOnClickListener {
                     sheetScrollY = settingsScroll.scrollY
-                    onPick(value)
-                    rebuildSettingsSheet()
-                    settingsScroll.scrollTo(0, sheetScrollY)
-                    settingsScroll.post { settingsScroll.scrollTo(0, sheetScrollY) }
+                    // ★ Never call onPick on the main thread. Settings changes reach
+                    // CameraController.applySettings -> onCamera (waits for rcam-camera),
+                    // which calls bindIdleInternal -> onMain (waits for THIS thread).
+                    // Calling it here deadlocks both and the ROM raises an input-dispatch
+                    // ANR — the panel looks frozen. Same rule as the shutter/record paths.
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) { onPick(value) }
+                        rebuildSettingsSheet()
+                        settingsScroll.scrollTo(0, sheetScrollY)
+                        settingsScroll.post { settingsScroll.scrollTo(0, sheetScrollY) }
+                    }
                 }
                 addView(labelView, FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT, dp(32), Gravity.CENTER,
