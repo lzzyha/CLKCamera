@@ -432,23 +432,26 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
 
+        // Fixed 36dp height = the lamp/key circles, so vertical centering is exact:
+        // badge center y = 8 + 18 = 26dp, same as every circle on the row.
         recBadge = text("● REC 00:00", 12f, true, Gravity.CENTER).apply {
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(18).toFloat()
                 setColor(0x99C2185B.toInt())
             }
-            setPadding(dp(12), dp(3), dp(12), dp(3))
+            setPadding(dp(12), 0, dp(12), 0)
+            gravity = Gravity.CENTER
             maxLines = 1
             visibility = View.GONE
         }
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL,   // user: REC centered up top
+            dp(36),
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL,   // user: REC centered both ways
         ).apply {
-            // Same top line as the lamps and torch/tune keys (bar paddingTop = S2 = 8dp),
-            // centered between them; badge height ~30dp ≈ the 36dp keys.
+            // Same top line as the lamps and torch/tune keys (bar paddingTop = S2 = 8dp);
+            // with the matching 36dp height the badge is centered vertically too.
             topMargin = dp(UiToken.S2)
         }
         layer.addView(recBadge, badgeParams)
