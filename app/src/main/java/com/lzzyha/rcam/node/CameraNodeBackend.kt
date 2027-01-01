@@ -317,7 +317,8 @@ class CameraNodeBackend(
         camera?.applySettings(settingsCache)
         // Pre-record switch takes effect immediately, no app restart needed.
         if (settingsCache.prerecOn && !old.prerecOn) {
-            startPrerec()
+            val ok = startPrerec()
+            android.util.Log.i("RCam-Prerec", "switch on -> startPrerec=$ok recording=${camera?.isRecording} loop=${loopJob != null}")
         } else if (!settingsCache.prerecOn && old.prerecOn) {
             stopPrerec()
             clearPrerecFiles()
@@ -536,6 +537,7 @@ class CameraNodeBackend(
                     files.dropLast(2).forEach { runCatching { media.delete(it.name) } }
                 }
             } catch (t: Throwable) {
+                android.util.Log.w("RCam-Prerec", "buffer loop died: ${t.javaClass.simpleName}: ${t.message}")
                 if (t !is InterruptedException) {
                     NodeState.error.value = "预录缓冲中断：${t.message}"
                 }

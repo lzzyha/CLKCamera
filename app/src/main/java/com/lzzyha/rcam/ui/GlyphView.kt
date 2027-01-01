@@ -16,7 +16,7 @@ import kotlin.math.sin
  */
 class GlyphView(context: Context) : View(context) {
 
-    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR, POWER, BT, WEB, BATTERY }
+    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR, POWER, BT, WEB, BATTERY, PREREC }
 
     /** 0..1 charge for Kind.BATTERY; anything outside means "unknown" (outline only). */
     var level: Float = -1f
@@ -136,7 +136,38 @@ class GlyphView(context: Context) : View(context) {
             Kind.WEB -> drawWeb(canvas, cx, cy, r)
 
             Kind.BATTERY -> drawBattery(canvas, cx, cy, r)
+
+            Kind.PREREC -> drawPrerec(canvas, cx, cy, r)
         }
+    }
+
+    /**
+     * Pre-record lamp: a counter-clockwise arrow around a record dot — "the seconds
+     * before the shutter are kept". Rendered small next to the battery, so every
+     * measure is relative to [r] (the fixed-dp stroke used by FLIP would swallow a
+     * 13px icon whole).
+     */
+    private fun drawPrerec(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        ring.strokeWidth = r * 0.20f
+        val rad = r * 0.74f
+        rect.set(cx - rad, cy - rad, cx + rad, cy + rad)
+        // Negative sweep = counter-clockwise, i.e. looking backwards in time.
+        canvas.drawArc(rect, -60f, -270f, false, ring)
+        val end = Math.toRadians((-60f - 270f).toDouble())
+        val ex = cx + rad * cos(end).toFloat()
+        val ey = cy + rad * sin(end).toFloat()
+        // Tangent of a counter-clockwise walk at the arc's end.
+        val tx = sin(end).toFloat()
+        val ty = -cos(end).toFloat()
+        val len = rad * 0.52f
+        val half = rad * 0.38f
+        path.reset()
+        path.moveTo(ex + tx * len, ey + ty * len)
+        path.lineTo(ex - ty * half, ey + tx * half)
+        path.lineTo(ex + ty * half, ey - tx * half)
+        path.close()
+        canvas.drawPath(path, solid)
+        canvas.drawCircle(cx, cy, r * 0.26f, solid)
     }
 
     /**
