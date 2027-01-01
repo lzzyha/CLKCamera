@@ -82,12 +82,17 @@ When a remote pressed the shutter, nothing moved on the camera screen, so anyone
 - The preview screen polls the counter every 120ms (simpler than a Flow collection, with no lifecycle edge cases) and on change plays: a white overlay at 0.55 alpha fading out over 400ms, the shutter key springing from 0.88× back to 1×, and the caption reading "已拍照" for 1.2 seconds.
 - The white layer covers the viewfinder only, never the top status or bottom controls, so the whole screen does not blink.
 
-### 2.7 On-device UI
+### 2.7 On-device UI (iPhone-style, 2x scale)
 
 - Full-bleed preview with self-drawn `GlyphView` icons (shutter, record, stop, flip, torch, remote, gear): no bitmap assets, crisp at any density.
-- Landscape layout (682×422): a vertical column on the right edge holds the 88dp shutter (top) and the 88dp record key (below); top-left has the status line, remote/web chips, torch and settings; bottom-left has the zoom chips (1x/3x/5x, generated from the camera's usable zoom range; the 0.6x ultra-wide is black on this unit and is no longer offered), the album thumbnail (three stacked "sheets") and the lens switch.
-- Gear at top right opens settings. The two old "start/stop service" buttons are replaced by system `Switch` rows (whole row tappable); the three action buttons are 48dp rounded with ripples, matching Android touch conventions.
-- Two QR codes remain: "join camera Wi-Fi" (`WIFI:T:WPA;S:...;P:...;;`, which the iOS camera app can join directly) and "bind with WeChat" (`rcam://pair?...`). The PIN is still generated and still used for QR and BLE auth, but is no longer shown as large text — scanning covers the typing case.
+- Landscape layout (682×422 cover panel, density 160 so 1dp≈1px):
+  - **Top bar** (~120px): status line (service state + IP, single line, ellipsized) with the remote/web chips below it on the left; torch / tune / gear as three 96px round keys on the right.
+  - **Bottom band**: album thumbnail stack at bottom-left; a 延时/视频/照片 (timelapse/video/photo) mode strip in the middle — glass capsule background with an amber selection slider, swipeable left/right (slider follows with a 160ms decelerate animation); one unified shutter below it (photo = white ring, video = red with white square, timelapse = red with dot). While recording the caption reads "停止" (stop).
+  - **Right corridor**: 0.6x / 1x / 2x zoom pills stacked vertically (64px wide, top-aligned to clear the top bar and shutter band).
+- **Uniform 2x scale funnel**: `UiToken.SCALE = 2f`; every chrome dimension is authored at the original design value and multiplied through `UiToken.dp()/sp()`. All text uses `COMPLEX_UNIT_PX` — the cover panel has `font_scale=1.88`, so SP would be polluted by the system font scale a second time. Icon stroke widths, focus ring and spirit level scale with it; the composition grid is content, not chrome, and stays unscaled.
+- **In-view notices replace Toast**: `Toast.makeText` creates its own window outside the view tree, so it never inherits `root.rotation = 180f` and appeared upside down against the rotated UI. Notices are now a self-drawn TextView inside the root (near-solid dark fill, hairline stroke, rounded corners, 2x type, 2.2s auto fade-out), upright like everything else. "开始录像" / "录像已保存" / "已保存 IMG_…" verified upright on-device via screenshots.
+- **Tuning sheet**: opened by the gear/tune key; 9 option rows (quality / fps / stabilization / white balance / grid / level / interval / loop segment / loop budget). At 2x the content is ~1078px tall vs the 422px panel, so it lives in a fixed 660×390 `ScrollView` viewport with the background on the ScrollView so it covers the whole viewport. The 5 white-balance chips overflow the row width, so that row alone scrolls horizontally (`HorizontalScrollView` + fixed 88px chip cells). The sheet's `elevation` sits above all chrome so it behaves as a proper modal over the top bar and shutter band.
+- Two QR codes remain (settings page): "join camera Wi-Fi" (`WIFI:T:WPA;S:...;P:...;;`, which the iOS camera app can join directly) and "bind with WeChat" (`rcam://pair?...`). The PIN is still generated and still used for QR and BLE auth, but is no longer shown as large text — scanning covers the typing case.
 
 ### 2.8 Lens self-selection on a folded, cover-only unit
 
@@ -100,6 +105,16 @@ The fallback is three layers deep and hard-codes no model:
 3. As soon as a lens delivers a real picture, its index is stored in the `rcam` preference `goodLens` and reused on the next start, skipping the 1.2 s black window.
 
 The label reads "lens 2/2 · back #1", showing both the position and the camera id; pressing the lens button still overrides the automatic choice.
+
+### 2.9 Cover-panel UI engineering traps (measured during the 2x round)
+
+1. **LinearLayout WRAP_CONTENT nesting trap**: a weight=1 / width=0 child inside a WRAP_CONTENT parent gets re-measured against "leftover space", collapsing chip rows into one-character-wide vertical strips. Fix: give key columns an **explicit pixel width** (top-bar status column 320px), add `maxLines=1 + ellipsize=END` to chips, tighten padding/margins. 682px top-bar budget: 20 left + 320 status + 3×96 keys + 2×8 gaps + 16 right = 640 ≤ 682.
+2. **Z-order trap**: the tuning sheet viewport covers nearly the whole panel but is added to the layer **before** the top bar / shutter band, so the later chrome draws over it — first and last rows hidden, looking like "clipping / translucency". Fix: raise the sheet's `elevation` above all chrome and below notices. During debugging this was briefly misdiagnosed as a ScrollView scroll-restore issue; `scrollY` was in fact always 0.
+3. **ScrollView position restore**: after rebuilding children, ScrollView restores its old scroll offset during layout, overriding any `scrollTo(0,0)` issued before layout. Now `isSaveEnabled=false` plus manual `sheetScrollY` management (reset on open, preserved across chip picks).
+4. **vivo ROM swallows app logs**: `Log.i` is completely invisible in logcat. Debugging uses a file trace instead (`getExternalFilesDir(null)/ui_trace.txt`; `uiTrace()` stays in the code).
+5. **Two coordinate systems on the cover panel**: `uiautomator dump` bounds are raw coordinates and can be fed straight to `input -d 1 tap`; `screencap` needs the physical display ID (`4630946993847360387`; `-d 1` fails with Status -2), and screenshots must be rotated 180° (PIL) to read upright. **Vertical direction is inverted**: scrolling the sheet down means `swipe` from small y to large y. A swipe starting inside a chip/row container gets swallowed by the child, and short swipes register as taps; the reliable lane is the blank column at the sheet's right edge.
+6. **Verification timing**: notices only show for 2.2s and each adb command round-trips 1–2s, so "tap in one command, screencap in the next" always misses the window. Chain them in **one shell**: `input tap; sleep 1; screencap`.
+7. **The cover-display instance gets killed by the system**: after a chip pick triggers a rebuild, the display-1 MainActivity is occasionally reclaimed (cover panel goes black, only d0 remains in topResumedActivity). Recover with `am start --display 1 -n com.vivo.camera2pd/com.lzzyha.rcam.ui.MainActivity`. ROM behavior, not an app crash.
 
 ## 3. Web console (`/ui`)
 

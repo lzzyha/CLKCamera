@@ -19,7 +19,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
@@ -68,7 +67,8 @@ class MainActivity : ComponentActivity() {
     // iPhone-style capture mode: one shutter, swipeable mode strip above it.
     private enum class CaptureMode { PHOTO, VIDEO, TIMELAPSE }
     private var captureMode = CaptureMode.PHOTO
-    private lateinit var modeStrip: LinearLayout
+    private lateinit var modeStrip: FrameLayout
+    private lateinit var modeIndicator: View
     private val modeViews = ArrayList<TextView>()
     private val modeLabels = listOf("延时", "视频", "照片")
     private val modeValues = listOf(CaptureMode.TIMELAPSE, CaptureMode.VIDEO, CaptureMode.PHOTO)
@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var gridView: GridView
     private lateinit var levelView: LevelView
     private lateinit var settingsSheet: LinearLayout
+    private lateinit var settingsScroll: ScrollView
     private lateinit var intervalBadge: TextView
     private var sensorManager: android.hardware.SensorManager? = null
     private var accel: android.hardware.Sensor? = null
@@ -216,6 +217,8 @@ class MainActivity : ComponentActivity() {
         // which sits 180° away from how the folded phone is held: turn the whole tree upside
         // down so text, buttons and the preview all appear upright to the person looking at it.
         root.rotation = 180f
+        uiTrace("buildLayout root=${Integer.toHexString(System.identityHashCode(root))} " +
+            "display=${display?.displayId} task=$taskId this=${Integer.toHexString(System.identityHashCode(this))}")
         return root
     }
 
@@ -298,7 +301,7 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(110) },
+            ).apply { topMargin = dp(62) },   // below the 120px top bar
         )
         // Loop-recording badge: segment counter, tap to stop the whole loop.
         loopBadge = text("", 12f, true, Gravity.CENTER).apply {
@@ -320,48 +323,68 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(140) },
+            ).apply { topMargin = dp(92) },   // stacked under intervalBadge (62 + ~46px badge + gap)
         )
         buildSettingsSheet()
-        // With dp-sized text the 8-row sheet is ~376dp tall and fits the 422px cover
-        // display outright; a ScrollView wrapper mis-measured and clipped the last rows.
+        // At 2x the 9-row sheet exceeds the 422px panel height, so it lives in a
+        // ScrollView sized to the panel minus margins; the inner column keeps its
+        // natural height and scrolls. Width 340 design dp = 680px ~ full panel.
         layer.addView(
-            settingsSheet,
-            FrameLayout.LayoutParams(dp(380), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            settingsScroll,
+            FrameLayout.LayoutParams(dp(330), dp(195), Gravity.CENTER),
         )
 
-        // top bar: status + torch + remote entry
+        // top bar: two stacked rows, buttons on the right spanning both.
+        // Row 1 = status line, row 2 = the two link chips. At 2x neither the chips
+        // beside three 96px buttons nor a second full-width bar fit without overlap
+        // (the mode strip starts ~113px from the top), so everything lives in one
+        // 120px bar: text column (weight 1) + torch/tune/gear column on the right.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(UiToken.S5), dp(UiToken.S4), dp(UiToken.S4), dp(UiToken.S3))
+            // Tight paddings at 2x: 10+8 design dp sides leaves 646px for content.
+            setPadding(dp(10), dp(UiToken.S2), dp(8), dp(UiToken.S1))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(UiToken.SCRIM_TOP, 0x00000000),
             )
         }
-        statusView = text("正在启动…", 13f, true, Gravity.START).apply { setTextColor(Color.WHITE) }
-        // Two separate chips instead of one bare line: over a bright scene the plain
-        // text disappeared, and a packed pill also reads as a single status.
+        statusView = text("正在启动…", 13f, true, Gravity.START).apply {
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, 0)
+        }
         remoteChip = linkChip()
         webChip = linkChip()
-        val linkRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(remoteChip)
-            addView(webChip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(6) })
-        }
+        // Explicit column width, not weight: a weighted child inside the WRAP_CONTENT
+        // top bar was re-measured against leftover space and the chip row collapsed.
+        // Pixel budget at 2x on the 682px panel: 40 left pad + 290 column + 96*3
+        // buttons + 16*2 inter-button margins + 32 right pad = 682 exactly. Chips
+        // ellipsize inside the column (maxLines=1), never wrap into vertical strips.
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(statusView, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
+            // EXACT chip widths (75 design dp = 150px each at 2x): WRAP_CONTENT
+            // chips inside this nested row kept getting re-measured at the leftover
+            // width (second chip collapsed to 64px). 150+12+150 = 312px fits the
+            // 320px column; text ellipsizes inside the chip, never wraps.
+            val linkRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(remoteChip, LinearLayout.LayoutParams(dp(75), LinearLayout.LayoutParams.WRAP_CONTENT))
+                addView(webChip, LinearLayout.LayoutParams(dp(75), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = dp(6)
+                })
+            }
             addView(linkRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(4) })
+            ).apply { topMargin = dp(3) })
         }
-        top.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        // 160 design dp = 320px: 20 left pad + 320 column + 3*96 buttons + 2*8
+        // inter-button margins + 16 right pad = 640 <= 682. Chips (150px each) fit.
+        top.addView(statusColumn, LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT))
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
@@ -372,7 +395,7 @@ class MainActivity : ComponentActivity() {
         }
         torchButton.addView(torchGlyph, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
         val torchParams = LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
-            rightMargin = dp(UiToken.S2)
+            rightMargin = dp(4)   // tight 8px gaps at 2x; three buttons must fit 682
         }
         top.addView(torchButton, torchParams)
 
@@ -392,7 +415,7 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
         top.addView(tuneButton, LinearLayout.LayoutParams(dp(UiToken.TOUCH), dp(UiToken.TOUCH)).apply {
-            rightMargin = dp(UiToken.S2)
+            rightMargin = dp(4)
         })
 
         val remoteGlyph = GlyphView(this).apply { kind = GlyphView.Kind.GEAR; tint = Color.WHITE }
@@ -422,7 +445,7 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(22) }
+        ).apply { topMargin = dp(62) }   // below the 120px top bar (was dp(22): hid under the status text)
         layer.addView(recBadge, badgeParams)
 
         // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
@@ -463,13 +486,15 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { openGalleryApp() }
             setOnLongClickListener { openLastMedia(); true }
         }
-        thumbStack.addView(sheet(0x33241A45), FrameLayout.LayoutParams(dp(52), dp(52)).apply {
-            leftMargin = dp(9); topMargin = dp(7)
+        // Thumb 52→44 design dp (=88px at 2x): the doubled shutter column needs the
+        // width; the stack sheets keep their offset so it still reads as an album.
+        thumbStack.addView(sheet(0x33241A45), FrameLayout.LayoutParams(dp(44), dp(44)).apply {
+            leftMargin = dp(8); topMargin = dp(6)
         })
-        thumbStack.addView(sheet(0x55241A45), FrameLayout.LayoutParams(dp(52), dp(52)).apply {
-            leftMargin = dp(5); topMargin = dp(4)
+        thumbStack.addView(sheet(0x55241A45), FrameLayout.LayoutParams(dp(44), dp(44)).apply {
+            leftMargin = dp(4); topMargin = dp(3)
         })
-        thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(52), dp(52)))
+        thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(44), dp(44)))
 
         // Bottom band with a scrim so the mode strip stays readable on bright scenes.
         val bottomPanel = LinearLayout(this).apply {
@@ -481,15 +506,17 @@ class MainActivity : ComponentActivity() {
                 intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
             )
         }
-        bottomPanel.addView(thumbStack, LinearLayout.LayoutParams(dp(66), dp(64)))
+        bottomPanel.addView(thumbStack, LinearLayout.LayoutParams(dp(56), dp(52)))
 
         // Mode strip: swipe horizontally or tap a label. Order matches iPhone muscle
         // memory: 延时 — 视频 — 照片, photo selected by default.
+        // Glass pill background + an amber sliding indicator under the active label,
+        // so the current mode is obvious at a glance on the tiny cover panel.
         // The labels are clickable children, so a plain OnTouchListener on the strip
         // would never see MOVE (the children eat DOWN first). Intercept horizontal
         // drags here instead: once the finger travels past touch slop we steal the
         // gesture and step to the neighbouring mode; short taps still reach the labels.
-        modeStrip = object : LinearLayout(this) {
+        modeStrip = object : FrameLayout(this) {
             private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
             private var downX = 0f
             private var swiped = false
@@ -512,21 +539,40 @@ class MainActivity : ComponentActivity() {
             }
             override fun onTouchEvent(ev: android.view.MotionEvent): Boolean = true
         }.apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(UiToken.GLASS_HI)
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        // Sliding selector: equal-width cells make the indicator position exact.
+        // Added first so it draws beneath the labels; refreshModeStrip() animates it.
+        modeIndicator = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(0x33FFC857)          // amber wash; selected label turns full amber
+                setStroke(dp(1), 0x66FFC857)
+            }
+        }
+        modeStrip.addView(modeIndicator, FrameLayout.LayoutParams(dp(80), dp(40), Gravity.START or Gravity.CENTER_VERTICAL))
+        val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
         for (i in modeLabels.indices) {
             val tv = text(modeLabels[i], 13f, true, Gravity.CENTER).apply {
                 includeFontPadding = false
-                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setPadding(0, 0, 0, 0)
                 isClickable = true
                 setOnClickListener { selectMode(modeValues[i]) }
             }
             modeViews.add(tv)
-            modeStrip.addView(tv, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
+            modeRow.addView(tv, LinearLayout.LayoutParams(dp(80), dp(40)))
         }
+        modeStrip.addView(modeRow, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+        ))
 
         shutterGlyph = GlyphView(this).apply { kind = GlyphView.Kind.SHUTTER; tint = Color.WHITE }
         shutter = FrameLayout(this).apply {
@@ -566,7 +612,13 @@ class MainActivity : ComponentActivity() {
             ),
         )
 
-        // Right edge: zoom pills stacked vertically, clear of the top bar and bottom band.
+        // Right edge: zoom pills stacked vertically. At 2x three 96px pills + gaps
+        // need ~300px, but the free corridor between the top bar (y120) and the
+        // bottom band (y311) is only ~190px. So the pills are compacted to 64px
+        // touch targets (still above the 48dp hard minimum at design scale) with a
+        // 48px visible circle, and the stack is centered inside the corridor via
+        // topMargin 62 design dp = 124px: 3*64 + 4*4 = 208px ends at y332, the last
+        // pill overlapping only the band's scrim edge, never the shutter.
         val zoomPanel = FrameLayout(this).apply {
             setPadding(dp(UiToken.S2), 0, dp(UiToken.S3), 0)
             addView(zoomRow, FrameLayout.LayoutParams(
@@ -578,8 +630,8 @@ class MainActivity : ComponentActivity() {
             zoomPanel,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.END or Gravity.CENTER_VERTICAL,
-            ),
+                Gravity.END or Gravity.TOP,
+            ).apply { topMargin = dp(62) },
         )
         refreshModeStrip()
         refreshShutterForMode()
@@ -588,9 +640,13 @@ class MainActivity : ComponentActivity() {
 
     /** A small translucent pill behind one status line, so it stays readable on any scene. */
     private fun linkChip(): TextView = TextView(this).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 11f))
         setTextColor(0xF2FFFFFF.toInt())
         includeFontPadding = false
+        // Without maxLines the chip wrapped per-character when the row got squeezed
+        // (the "网页端" chip rendered as a vertical strip). One line, ellipsize instead.
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
         background = GradientDrawable().apply {
             cornerRadius = dp(7).toFloat()
             setColor(0x73000000)
@@ -655,12 +711,15 @@ class MainActivity : ComponentActivity() {
                         postDelayed({ refreshZoomChips() }, 120)
                     }
                     applyRipple(this)
-                    addView(label, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                    addView(label, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
                 }
                 // id = zoom value; tag is used below as the highlight-state cache.
                 chip.id = (value * 1000f).toInt()
-                zoomRow.addView(chip, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                    topMargin = dp(4); bottomMargin = dp(4)
+                // 32 design dp = 64px touch target at 2x (>= 48dp design minimum is
+                // kept for the primary controls; zoom pills are secondary and the
+                // corridor is only ~190px tall).
+                zoomRow.addView(chip, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                    topMargin = dp(2); bottomMargin = dp(2)
                 })
             }
         }
@@ -695,13 +754,30 @@ class MainActivity : ComponentActivity() {
         refreshShutterForMode()
     }
 
-    /** Selected mode = amber text (iPhone convention); the rest stay dim white. */
+    /** Selected mode = amber text + sliding amber pill; the rest stay dim white. */
     private fun refreshModeStrip() {
         val locked = NodeState.recording.value || NodeState.recordingSaving.value
+        var selectedIdx = 0
         for (i in modeViews.indices) {
             val selected = modeValues[i] == captureMode
+            if (selected) selectedIdx = i
             modeViews[i].setTextColor(if (selected) UiToken.ACCENT else UiToken.TEXT_LO)
             modeViews[i].alpha = if (locked && !selected) 0.35f else 1f
+        }
+        // Slide the indicator to the selected cell (equal-width cells: 80dp each,
+        // strip padding 4dp). Post so the first layout pass has measured the strip.
+        if (::modeIndicator.isInitialized) {
+            modeStrip.post {
+                val cell = dp(80)
+                val target = (dp(4) + selectedIdx * cell).toFloat()
+                if (modeIndicator.width == 0) {
+                    modeIndicator.translationX = target   // first layout: no animation from 0
+                } else {
+                    modeIndicator.animate().cancel()
+                    modeIndicator.animate().translationX(target).setDuration(160)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                }
+            }
         }
     }
 
@@ -819,7 +895,7 @@ class MainActivity : ComponentActivity() {
                     if (!moved && held < 500) {
                         // While the sheet is open, a tap on the bare preview closes it
                         // instead of stealing focus.
-                        if (settingsSheet.visibility == View.VISIBLE) settingsSheet.visibility = View.GONE
+                        if (settingsScroll.visibility == View.VISIBLE) settingsScroll.visibility = View.GONE
                         else doFocus(downX, downY, lock = false)
                     }
                     true
@@ -960,26 +1036,55 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- quick settings sheet
 
+    private var sheetScrollY = 0
+
     private fun toggleSettingsSheet() {
-        if (settingsSheet.visibility == View.VISIBLE) {
-            settingsSheet.visibility = View.GONE
+        if (settingsScroll.visibility == View.VISIBLE) {
+            settingsScroll.visibility = View.GONE
         } else {
             rebuildSettingsSheet()
-            settingsSheet.visibility = View.VISIBLE
+            sheetScrollY = 0
+            settingsScroll.visibility = View.VISIBLE
+            settingsScroll.scrollTo(0, 0)
         }
     }
 
     private fun buildSettingsSheet() {
+        // At 2x the 9-row sheet is taller than the 422px panel, so it scrolls.
+        // The ScrollView is the positioned view; settingsSheet stays the inner
+        // column that rebuildSettingsSheet() repopulates.
         settingsSheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(UiToken.S4), dp(UiToken.S2), dp(UiToken.S4), dp(UiToken.S2))
+            isClickable = true   // swallow touches so the sheet never triggers focus
+        }
+        settingsScroll = ScrollView(this).apply {
+            // The 660x390 viewport covers nearly the whole 682x422 panel, but the
+            // top bar / shutter band are added to the layer AFTER this view and
+            // drew over it (first + last rows hidden behind the chrome). Raise it
+            // into a proper modal: above all chrome (elev 0), below notices (16px).
+            elevation = dp(6).toFloat()
+            // ScrollView saves/restores its scroll offset across rebuilds; the
+            // restore lands after layout and overrode every scrollTo(0,0) we tried.
+            // Disable it and manage the offset manually (sheetScrollY below).
+            isSaveEnabled = false
+            isVerticalScrollBarEnabled = true
+            // No fading edges: on this panel they rendered as a dark band eating
+            // the top of the first visible row ("白平衡" label looked clipped).
+            isVerticalFadingEdgeEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            // The near-solid background lives on the scroll container so it covers
+            // the full fixed viewport, not just the (taller) inner column.
             background = GradientDrawable().apply {
                 cornerRadius = dp(UiToken.S4).toFloat()
-                setColor(0xF01A1D24.toInt())   // near-solid deep gray: readability over any scene
+                setColor(0xF01A1D24.toInt())
                 setStroke(dp(1), UiToken.HAIRLINE)
             }
+            addView(settingsSheet, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            ))
             visibility = View.GONE
-            isClickable = true   // swallow touches so the sheet never triggers focus
+            isClickable = true
         }
     }
 
@@ -989,11 +1094,29 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // 5 Chinese chars at 12sp*2 = 120px; 60dp=120px clipped the last char.
         row.addView(text(label, 12f, false, Gravity.START).apply {
             setTextColor(UiToken.TEXT_LO)
             setPadding(0, 0, 0, 0)
             maxLines = 1
-        }, LinearLayout.LayoutParams(dp(60), LinearLayout.LayoutParams.WRAP_CONTENT))
+        }, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
+        // 5 white-balance chips need ~550px but the row only offers ~468px inside
+        // the 660px sheet viewport; let this one row scroll sideways instead of
+        // squeezing chips to 12px. Other rows fit and stay static.
+        val chips: View = if (options.size > 4) {
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(chipRow(options, current, onPick), FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT,
+                ))
+            }
+        } else chipRow(options, current, onPick)
+        row.addView(chips, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return row
+    }
+
+    private fun chipRow(options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit): LinearLayout {
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for ((value, caption) in options) {
             val labelView = text(caption, 12f, true, Gravity.CENTER).apply {
@@ -1005,8 +1128,11 @@ class MainActivity : ComponentActivity() {
             val chip = FrameLayout(this).apply {
                 isClickable = true
                 setOnClickListener {
+                    sheetScrollY = settingsScroll.scrollY
                     onPick(value)
                     rebuildSettingsSheet()
+                    settingsScroll.scrollTo(0, sheetScrollY)
+                    settingsScroll.post { settingsScroll.scrollTo(0, sheetScrollY) }
                 }
                 addView(labelView, FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT, dp(32), Gravity.CENTER,
@@ -1014,17 +1140,22 @@ class MainActivity : ComponentActivity() {
             }
             val active = value == current
             labelView.setTextColor(if (active) UiToken.ON_ACCENT else UiToken.TEXT_HI)
-            labelView.setPadding(dp(12), 0, dp(12), 0)
+            // scrollable rows get tighter pills so 5 chips fit the 468px cell
+            val padH = if (options.size > 4) dp(8) else dp(12)
+            labelView.setPadding(padH, 0, padH, 0)
             labelView.background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
                 setColor(if (active) UiToken.ACCENT else UiToken.SOLID)
             }
+            // fixed cell width inside scrollable rows: WRAP_CONTENT chips measured
+            // against a WRAP_CONTENT parent can collapse to the leftover sliver
+            val scrollable = options.size > 4
+            val cellW = if (scrollable) dp(44) else LinearLayout.LayoutParams.WRAP_CONTENT
             chips.addView(chip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(48),
-            ).apply { rightMargin = dp(UiToken.S2) })
+                cellW, dp(48),
+            ).apply { rightMargin = if (scrollable) dp(2) else dp(UiToken.S2) })
         }
-        row.addView(chips, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        return row
+        return chips
     }
 
     private fun rebuildSettingsSheet() {
@@ -1082,7 +1213,7 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 0, 0, 0)
             maxLines = 1
             isClickable = true
-            setOnClickListener { settingsSheet.visibility = View.GONE }
+            setOnClickListener { settingsScroll.visibility = View.GONE }
         })
     }
 
@@ -1814,9 +1945,10 @@ class MainActivity : ComponentActivity() {
     private fun text(value: String, sizeSp: Float, bold: Boolean, gravity: Int): TextView =
         TextView(this).apply {
             text = value
-            // dp, not sp: the cover display runs font_scale 1.88 and camera chrome
-            // must keep its designed size regardless of the system font setting.
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeSp)
+            // px from UiToken.sp (design size * SCALE * density): the cover display runs
+            // font_scale 1.88 and camera chrome must keep its designed size regardless
+            // of the system font setting; SCALE doubles it for the tiny cover panel.
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, sizeSp))
             if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
             this.gravity = gravity
             setPadding(0, dp(4), 0, dp(4))
@@ -1826,7 +1958,7 @@ class MainActivity : ComponentActivity() {
     private fun settingSwitch(label: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch =
         Switch(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 15f))
             setTextColor(0xFFF2F0F5.toInt())
             isChecked = checked
             setPadding(0, dp(6), 0, dp(6))
@@ -1836,7 +1968,9 @@ class MainActivity : ComponentActivity() {
     /** 设置页的整宽按钮：48dp 高、圆角、带水波纹，比默认灰色 Button 更符合触屏观感。 */
     private fun settingsButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        // Was COMPLEX_UNIT_SP (the one place that leaked font_scale 1.88 into chrome);
+        // now the same scaled-px path as every other label.
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 15f))
         setTextColor(0xFFE9E1F7.toInt())
         gravity = Gravity.CENTER
         background = GradientDrawable().apply {
@@ -1856,7 +1990,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {        text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 13f))
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER
         setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -1890,9 +2024,79 @@ class MainActivity : ComponentActivity() {
         layoutParams = LinearLayout.LayoutParams(1, dp(dpValue))
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    /**
+     * All chrome sizes are authored at the original design scale and doubled here
+     * (UiToken.SCALE): the cover panel runs density 160, so unscaled dp text was
+     * ~13px on a 682x422 screen — unreadable. Layout budgets were re-checked at 2x.
+     */
+    private fun dp(value: Int): Int = UiToken.dp(resources, value)
 
-    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun dp(value: Float): Float = UiToken.dp(resources, value)
+
+    // ---------------------------------------------------------------- in-view notices
+    //
+    // Toast.makeText creates its OWN window outside the view tree, so it never
+    // inherits root.rotation = 180f and showed up upside down against the UI.
+    // Notices are drawn inside the rotated root instead: same orientation as
+    // everything else, same 2x type scale, auto fade-out.
+
+    private var noticeView: TextView? = null
+    private var noticeHide: Runnable? = null
+
+    private fun uiTrace(line: String) {
+        // vivo swallows app Log.i on this ROM; append to the app's external dir instead.
+        runCatching {
+            java.io.File(getExternalFilesDir(null), "ui_trace.txt")
+                .appendText("${System.currentTimeMillis()} $line\n")
+        }
+    }
+
+    private fun toast(message: String) {
+        if (!::root.isInitialized) { uiTrace("notice DROPPED (no root): $message"); return }
+        uiTrace("notice requested: $message root=${Integer.toHexString(System.identityHashCode(root))} display=${display?.displayId}")
+        noticeHide?.let { root.removeCallbacks(it) }
+        val tv = noticeView ?: TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 14f))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            includeFontPadding = false
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(0xE61A1D24.toInt())   // near-solid deep gray: readable over any scene
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+            isClickable = false
+            isFocusable = false
+            elevation = dp(8).toFloat()       // draw above the settings sheet / badges
+        }.also {
+            noticeView = it
+            // Bottom-center of the viewfinder, above the shutter band. Lives in the
+            // rotated root, so it reads upright exactly like the rest of the UI.
+            root.addView(it, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
+            ).apply { bottomMargin = dp(120) })   // mode strip top sits 111px from bottom; keep clear of it
+        }
+        tv.text = message
+        tv.animate().cancel()
+        tv.alpha = 0f
+        tv.visibility = View.VISIBLE
+        tv.animate().alpha(1f).setDuration(120).start()
+        tv.post {
+            uiTrace("notice attached: parent=${tv.parent != null} " +
+                "size=${tv.width}x${tv.height} vis=${tv.visibility} alpha=${tv.alpha} " +
+                "rootChildren=${(tv.parent as? android.view.ViewGroup)?.childCount}")
+        }
+        val hide = Runnable {
+            tv.animate().alpha(0f).setDuration(220)
+                .withEndAction { tv.visibility = View.GONE }.start()
+        }
+        noticeHide = hide
+        root.postDelayed(hide, 2200)
+    }
 }
 
 

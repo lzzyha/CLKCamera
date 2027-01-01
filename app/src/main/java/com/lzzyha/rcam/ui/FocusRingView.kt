@@ -50,5 +50,5 @@ internal class FocusRingView(context: Context) : View(context) {
         }
     }
 
-    private fun dp(v: Float): Float = v * resources.displayMetrics.density
+    private fun dp(v: Float): Float = UiToken.dp(resources, v)
 }

@@ -43,7 +43,9 @@ class GlyphView(context: Context) : View(context) {
     private val path = Path()
     private val rect = RectF()
 
-    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+    // Scaled with the rest of the chrome (UiToken.SCALE) so strokes stay in
+    // proportion when the icons double in size.
+    private fun dp(value: Float): Float = UiToken.dp(resources, value)
 
     override fun onDraw(canvas: Canvas) {
         val size = minOf(width, height).toFloat()

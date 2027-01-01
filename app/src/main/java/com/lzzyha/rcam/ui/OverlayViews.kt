@@ -12,6 +12,8 @@ internal class GridView(context: Context) : View(context) {
         strokeWidth = dp(0.7f)
     }
 
+    // Grid hairlines stay at content scale (not chrome scale): composition aid, not a control.
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -62,5 +64,6 @@ internal class LevelView(context: Context) : View(context) {
         canvas.restore()
     }
 
-    private fun dp(v: Float): Float = v * resources.displayMetrics.density
+    // Level is chrome: scale strokes with UiToken.SCALE so it stays visible at 2x.
+    private fun dp(v: Float): Float = UiToken.dp(resources, v)
 }
