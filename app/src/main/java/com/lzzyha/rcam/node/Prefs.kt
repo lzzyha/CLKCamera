@@ -52,6 +52,11 @@ class Prefs(context: Context) : KeyValueStore {
     fun levelOn(): Boolean = sp.getBoolean("ui.level", false)
     fun setLevelOn(on: Boolean) { sp.edit().putBoolean("ui.level", on).apply() }
 
+    /** Whether the user left time-lapse running; only then may onResume re-arm it.
+     *  intervalSec alone is a settings value (>0 always) and must not auto-start. */
+    fun intervalWasOn(): Boolean = sp.getBoolean("ui.intervalOn", false)
+    fun setIntervalWasOn(on: Boolean) { sp.edit().putBoolean("ui.intervalOn", on).apply() }
+
     /** Action-cam kiosk: app is the default HOME; boot lands in the viewfinder. */
     fun kioskOn(): Boolean = sp.getBoolean("ui.kiosk", false)
     fun setKioskOn(on: Boolean) { sp.edit().putBoolean("ui.kiosk", on).apply() }

@@ -171,11 +171,11 @@ class MainActivity : ComponentActivity() {
         }
         maybeAskGallery()
         if (prefs.levelOn()) startLevelSensor()
-        // Resume time-lapse shooting if it was running before (survives activity restarts).
-        val interval = prefs.loadSettings().intervalSec
-        if (interval > 0 && !intervalRunning()) {
+        // Resume time-lapse only if the user left it running; intervalSec is a
+        // settings value (>0 always) and must not auto-start shooting on boot.
+        if (prefs.intervalWasOn() && !intervalRunning()) {
             captureMode = CaptureMode.TIMELAPSE
-            startInterval(interval)
+            startInterval(prefs.loadSettings().intervalSec)
         }
         if (::modeStrip.isInitialized) { refreshModeStrip(); refreshShutterForMode() }
     }
@@ -305,8 +305,8 @@ class MainActivity : ComponentActivity() {
             intervalBadge,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(30) },   // corridor below the top bar, above the bottom band (~y140)
+                Gravity.START or Gravity.TOP,
+            ).apply { topMargin = dp(52); leftMargin = dp(10) },   // own row below the top bar
         )
         // Loop-recording badge: segment counter, tap to stop the whole loop.
         loopBadge = text("", 11f, true, Gravity.CENTER).apply {
@@ -329,8 +329,8 @@ class MainActivity : ComponentActivity() {
             loopBadge,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(30) },   // same corridor slot as intervalBadge: the two never coexist
+                Gravity.START or Gravity.TOP,
+            ).apply { topMargin = dp(52); leftMargin = dp(10) },   // same slot as intervalBadge: never coexist
         )
         buildSettingsSheet()
         // At 2x the 9-row sheet exceeds the 422px panel height, so it lives in a
@@ -439,8 +439,13 @@ class MainActivity : ComponentActivity() {
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(30) }   // free corridor below the top bar; bottom band now starts ~y140
+            Gravity.TOP or Gravity.START,
+        ).apply {
+            // Own row just below the top bar (ends ~y100), left-aligned so the
+            // right zoom corridor stays clear; bottom band starts ~y140.
+            topMargin = dp(52)
+            leftMargin = dp(10)
+        }
         layer.addView(recBadge, badgeParams)
 
         // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
@@ -1230,11 +1235,12 @@ class MainActivity : ComponentActivity() {
 
     private fun startInterval(sec: Int) {
         val ok = CameraServerService.current?.startInterval(sec) == true
-        if (!ok) toast("服务还没起来")
+        if (ok) prefs.setIntervalWasOn(true) else toast("服务还没起来")
     }
 
     private fun stopInterval() {
         CameraServerService.current?.stopInterval()
+        prefs.setIntervalWasOn(false)
     }
 
     private fun intervalRunning(): Boolean = CameraServerService.current?.intervalActive() == true
