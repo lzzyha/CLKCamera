@@ -342,7 +342,7 @@ class CameraController(
      * under `com.lzzyha.rcam` every sub-1x frame is painted black (Y=0, UV=128) while the metadata
      * still reports activePhysicalId=3; under a whitelisted identity (`com.vivo.camera2pd`,
      * appType=17) the very same standard `CONTROL_ZOOM_RATIO=0.6` request yields a real picture
-     * (avgY≈133, verified 2027-01-01, see docs/交接-超广角物理流封锁定位-2027-01-01.md).
+     * (avgY≈133, verified 2027-01-01, see docs/交接.md §8).
      * So the floor follows the camera's reported minZoomRatio — no extra clamp. On a non-whitelisted
      * identity 0.6x will still be black; that is a HAL policy, not something the request can fix.
      */

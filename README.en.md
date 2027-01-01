@@ -9,6 +9,7 @@ There is nothing remote-specific in the camera: any HTTP client can drive it (se
 - Requirements and trade-offs: [docs/REQUIREMENTS.en.md](docs/REQUIREMENTS.en.md) · [中文](docs/需求说明.md)
 - Architecture and implementation: [docs/DESIGN.en.md](docs/DESIGN.en.md) · [中文](docs/设计说明.md)
 - HTTP and BLE protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md)
+- **Handoff / new machine / device specifics: [docs/交接.md](docs/交接.md) (single handoff entry, Chinese)**
 
 ## Features
 

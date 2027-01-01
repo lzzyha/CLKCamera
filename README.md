@@ -9,6 +9,7 @@
 - 需求与取舍：[docs/需求说明.md](docs/需求说明.md) · [English](docs/REQUIREMENTS.en.md)
 - 架构与实现：[docs/设计说明.md](docs/设计说明.md) · [English](docs/DESIGN.en.md)
 - 接口与蓝牙协议：[docs/PROTOCOL.md](docs/PROTOCOL.md)
+- **接手/换机/设备专项：[docs/交接.md](docs/交接.md)（唯一交接入口）**
 
 ## 功能
 
