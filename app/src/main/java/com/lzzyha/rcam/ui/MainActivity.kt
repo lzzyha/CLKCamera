@@ -346,7 +346,7 @@ class MainActivity : ComponentActivity() {
         // (the old gear key was dropped); right = torch/tune keys, right-aligned.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP   // user: lamps, REC and keys all top-aligned
             setPadding(dp(10), dp(UiToken.S2), dp(8), dp(UiToken.S1))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -367,12 +367,20 @@ class MainActivity : ComponentActivity() {
             // The lamp area doubles as the info/QR entry (user request: drop the gear).
             isClickable = true
             setOnClickListener { showInfo(true) }
+            // Lamps match the torch/tune keys: same 36dp glass circle, 16.5dp glyph
+            // (user: "三个图标与两个按钮大小一致"). Tint still signals live vs gray.
             val iconRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(serviceIcon, LinearLayout.LayoutParams(dp(20), dp(20)))
-                addView(remoteIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { leftMargin = dp(10) })
-                addView(webIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { leftMargin = dp(10) })
+                gravity = Gravity.TOP
+                listOf(serviceIcon, remoteIcon, webIcon).forEachIndexed { i, icon ->
+                    val tile = FrameLayout(this@MainActivity).apply {
+                        background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
+                        addView(icon, FrameLayout.LayoutParams(dp(16.5f).toInt(), dp(16.5f).toInt(), Gravity.CENTER))
+                    }
+                    addView(tile, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                        if (i > 0) leftMargin = dp(3)
+                    })
+                }
             }
             addView(iconRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -439,9 +447,9 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,   // user: REC centered up top
         ).apply {
-            // Own row just below the top bar (ends ~y100), centered between the
-            // lamps and the torch/tune keys; bottom band starts ~y140.
-            topMargin = dp(52)
+            // Same top line as the lamps and torch/tune keys (bar paddingTop = S2 = 8dp),
+            // centered between them; badge height ~30dp ≈ the 36dp keys.
+            topMargin = dp(UiToken.S2)
         }
         layer.addView(recBadge, badgeParams)
 
