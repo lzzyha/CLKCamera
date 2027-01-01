@@ -686,7 +686,9 @@ class MainActivity : ComponentActivity() {
         val batteryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(batteryIcon, LinearLayout.LayoutParams(dp(18), dp(13)))
+            // 24x13 box: the 4-segment cell is wider than the old bar; height stays
+            // so the row centerline still matches the mode strip.
+            addView(batteryIcon, LinearLayout.LayoutParams(dp(24), dp(13)))
             addView(batteryText, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { leftMargin = dp(2) })

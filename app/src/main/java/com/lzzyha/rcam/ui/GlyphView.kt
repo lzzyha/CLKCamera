@@ -27,14 +27,43 @@ class GlyphView(context: Context) : View(context) {
             }
         }
 
-    /** Charging flag for Kind.BATTERY: draws a bolt inside the cell. */
+    /** Charging flag for Kind.BATTERY: empty segments light up in a looping wave. */
     var charging: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
+                if (value) startChargeAnim() else stopChargeAnim()
                 invalidate()
             }
         }
+
+    private var chargeStart = 0L
+    private val chargeTick = object : Runnable {
+        override fun run() {
+            invalidate()
+            postDelayed(this, 450)
+        }
+    }
+
+    private fun startChargeAnim() {
+        removeCallbacks(chargeTick)
+        chargeStart = android.os.SystemClock.uptimeMillis()
+        if (isAttachedToWindow) postDelayed(chargeTick, 450)
+    }
+
+    private fun stopChargeAnim() {
+        removeCallbacks(chargeTick)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (charging && kind == Kind.BATTERY) startChargeAnim()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopChargeAnim()
+        super.onDetachedFromWindow()
+    }
 
     var kind: Kind = Kind.SHUTTER
         set(value) {
@@ -110,45 +139,44 @@ class GlyphView(context: Context) : View(context) {
         }
     }
 
-    /** Horizontal cell: outline + terminal nub, fill bar proportional to [level]. */
+    /**
+     * Horizontal cell: outline + terminal nub + four discrete segments (user found
+     * the continuous bar hard to read). Filled segments = ceil(level * 4). While
+     * charging, the empty segments light up one by one in a looping wave — the
+     * classic "filling up" animation, no bolt needed.
+     */
     private fun drawBattery(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-        ring.strokeWidth = r * 0.16f
-        val bw = r * 1.44f   // body width
-        val bh = r * 0.84f   // body height
-        val left = cx - bw / 2f - r * 0.10f
+        ring.strokeWidth = r * 0.15f
+        val bw = r * 1.72f   // body width (wider than before to fit 4 segments)
+        val bh = r * 0.92f   // body height
+        val left = cx - bw / 2f - r * 0.12f
         rect.set(left, cy - bh / 2f, left + bw, cy + bh / 2f)
         canvas.drawRoundRect(rect, r * 0.16f, r * 0.16f, ring)
         // terminal nub on the right
-        rect.set(left + bw + r * 0.06f, cy - bh * 0.22f, left + bw + r * 0.22f, cy + bh * 0.22f)
+        rect.set(left + bw + r * 0.06f, cy - bh * 0.22f, left + bw + r * 0.24f, cy + bh * 0.22f)
         canvas.drawRoundRect(rect, r * 0.06f, r * 0.06f, solid)
+
+        val pad = r * 0.20f
+        val innerL = left + pad
+        val innerT = cy - bh / 2f + pad
+        val innerB = cy + bh / 2f - pad
+        val gap = r * 0.10f
+        val segW = (bw - pad * 2f - gap * 3f) / 4f
+
         val lv = level
-        if (lv in 0f..1f) {
-            val pad = r * 0.16f
-            val innerW = (bw - pad * 2f) * lv
-            if (innerW > 0f) {
-                rect.set(left + pad, cy - bh / 2f + pad, left + pad + innerW, cy + bh / 2f - pad)
-                canvas.drawRoundRect(rect, r * 0.08f, r * 0.08f, solid)
-            }
-        }
-        if (charging) {
-            // Small bolt centered in the cell; drawn in the outline color over the
-            // fill, with a thin dark halo so it reads on both fill and empty space.
-            val bx = left + bw / 2f
-            val br = bh * 0.42f
-            path.reset()
-            path.moveTo(bx + br * 0.16f, cy - br)
-            path.lineTo(bx - br * 0.52f, cy + br * 0.10f)
-            path.lineTo(bx - br * 0.04f, cy + br * 0.10f)
-            path.lineTo(bx - br * 0.16f, cy + br)
-            path.lineTo(bx + br * 0.52f, cy - br * 0.16f)
-            path.lineTo(bx + br * 0.04f, cy - br * 0.16f)
-            path.close()
-            val halo = Paint(solid).apply { color = 0xB3000000.toInt() }
-            canvas.save()
-            canvas.scale(1.25f, 1.25f, bx, cy)
-            canvas.drawPath(path, halo)
-            canvas.restore()
-            canvas.drawPath(path, solid)
+        if (lv !in 0f..1f) return   // unknown: outline only
+        val filled = kotlin.math.ceil(lv * 4f).toInt().coerceIn(0, 4)
+        // Charging wave: empty segments light up sequentially, then the wave resets.
+        val empty = 4 - filled
+        val extra = if (charging && empty > 0) {
+            val elapsed = android.os.SystemClock.uptimeMillis() - chargeStart
+            ((elapsed / 450L) % (empty + 1L)).toInt()
+        } else 0
+        for (i in 0 until 4) {
+            if (i >= filled + extra) break
+            val x = innerL + i * (segW + gap)
+            rect.set(x, innerT, x + segW, innerB)
+            canvas.drawRoundRect(rect, r * 0.06f, r * 0.06f, solid)
         }
     }
 
