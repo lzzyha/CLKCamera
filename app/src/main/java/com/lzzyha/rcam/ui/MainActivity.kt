@@ -733,8 +733,21 @@ class MainActivity : ComponentActivity() {
             pct <= 10 -> 0xFFE53935.toInt()
             else -> 0xF2FFFFFF.toInt()
         }
+        // Charging state: on this vivo ROM BatteryManager.isCharging lies (false
+        // while USB-powered) and EXTRA_STATUS sticks at CHARGING even after the
+        // power source drops. EXTRA_PLUGGED tracks the powered flags faithfully,
+        // so "any power source attached" is the reliable charging signal.
+        val charging = runCatching {
+            val sticky = registerReceiver(
+                null,
+                android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            )
+            val plugged = sticky?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            plugged != 0
+        }.getOrDefault(false)
         batteryIcon.tint = color
         batteryIcon.level = if (pct in 0..100) pct / 100f else -1f
+        batteryIcon.charging = charging
         batteryText.text = if (pct in 0..100) "$pct%" else "--"
         batteryText.setTextColor(color)
     }

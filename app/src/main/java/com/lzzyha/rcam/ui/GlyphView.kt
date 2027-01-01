@@ -27,6 +27,15 @@ class GlyphView(context: Context) : View(context) {
             }
         }
 
+    /** Charging flag for Kind.BATTERY: draws a bolt inside the cell. */
+    var charging: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
     var kind: Kind = Kind.SHUTTER
         set(value) {
             if (field != value) {
@@ -120,6 +129,26 @@ class GlyphView(context: Context) : View(context) {
                 rect.set(left + pad, cy - bh / 2f + pad, left + pad + innerW, cy + bh / 2f - pad)
                 canvas.drawRoundRect(rect, r * 0.08f, r * 0.08f, solid)
             }
+        }
+        if (charging) {
+            // Small bolt centered in the cell; drawn in the outline color over the
+            // fill, with a thin dark halo so it reads on both fill and empty space.
+            val bx = left + bw / 2f
+            val br = bh * 0.42f
+            path.reset()
+            path.moveTo(bx + br * 0.16f, cy - br)
+            path.lineTo(bx - br * 0.52f, cy + br * 0.10f)
+            path.lineTo(bx - br * 0.04f, cy + br * 0.10f)
+            path.lineTo(bx - br * 0.16f, cy + br)
+            path.lineTo(bx + br * 0.52f, cy - br * 0.16f)
+            path.lineTo(bx + br * 0.04f, cy - br * 0.16f)
+            path.close()
+            val halo = Paint(solid).apply { color = 0xB3000000.toInt() }
+            canvas.save()
+            canvas.scale(1.25f, 1.25f, bx, cy)
+            canvas.drawPath(path, halo)
+            canvas.restore()
+            canvas.drawPath(path, solid)
         }
     }
 
