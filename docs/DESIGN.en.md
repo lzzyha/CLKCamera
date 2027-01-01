@@ -67,11 +67,11 @@ Zoom floor: clamped to 1x (`MIN_USABLE_ZOOM = 1.0f`), chips are 1x/3x/5x. **The 
 
 ### 2.5 State and "who is in control"
 
-The preview screen carries three lines top-left: service status + address, two status chips, and (on the settings page) BLE state.
+The preview screen carries three status lamps top-left (service / remote / web) with an IP:port line beneath; BLE detail lives on the settings page.
 
 - **Remote (BLE)**: after every connect, disconnect and command, `BleControlServer` counts sessions that completed `AUTH OK` and writes `NodeState.remoteCount`. A connection that never authenticates does not count — it cannot control anything anyway.
 - **Web page**: `WebPresence` stamps the time on every `/ui` or `/api/v1/status` request; a stamp within 12 seconds means "present". The page already polls every 2 seconds, so closing the tab or losing the network turns it grey within 12 seconds.
-- Chip style: translucent black (`#73000000`), 1dp light stroke, 7dp radius, `遥控器：● 已连接`. Green dot `#34D07A` when connected, grey-violet `#7E7391` when not. The background exists because bare text dissolves into a bright scene.
+- Lamp style: self-drawn `GlyphView` power / bluetooth / globe icons at 40px. Service running = green `#34D07A`, remote connected = blue `#5AB0FF`, web present = amber (ACCENT); inactive = grey-violet `#7E7391`. The IP:port line below is 22px white at 80%.
 - `/api/v1/status` returns `remoteCount`, which is how the web header shows "remote connected".
 
 ### 2.6 Shutter feedback, including remote shots
@@ -86,9 +86,10 @@ When a remote pressed the shutter, nothing moved on the camera screen, so anyone
 
 - Full-bleed preview with self-drawn `GlyphView` icons (shutter, record, stop, flip, torch, remote, gear): no bitmap assets, crisp at any density.
 - Landscape layout (682×422 cover panel, density 160 so 1dp≈1px):
-  - **Top bar** (~120px): status line (service state + IP, single line, ellipsized) with the remote/web chips below it on the left; torch / tune / gear as three 96px round keys on the right.
-  - **Bottom band**: album thumbnail stack at bottom-left; a 延时/视频/照片 (timelapse/video/photo) mode strip in the middle — glass capsule background with an amber selection slider, swipeable left/right (slider follows with a 160ms decelerate animation); one unified shutter below it (photo = white ring, video = red with white square, timelapse = red with dot). While recording the caption reads "停止" (stop).
+  - **Top bar**: three status lamps on the left (power = service, bluetooth = remote, globe = web console), colored when live (green / blue / amber) and gray otherwise; a single `IP:port` line beneath them (shows "starting… / service off" when not running, "recording / saving…" while capturing). Torch / tune / gear as three 96px round keys on the right.
+  - **Bottom band** (two rows): top row = the unified shutter at **60% of its previous size** (41dp button + 36dp glyph; photo = white ring, video = red with white square, timelapse = red with dot) with its caption below ("停止"/stop while recording); **bottom row = the 延时/视频/照片 (timelapse/video/photo) mode strip pinned to the very bottom edge** — glass capsule background with an amber selection slider, swipeable left/right (160ms decelerate animation). The album thumbnail stack floats bottom-left, left of the strip.
   - **Right corridor**: 0.6x / 1x / 2x zoom pills stacked vertically (64px wide, top-aligned to clear the top bar and shutter band).
+  - **Status badges** (REC timer / interval counter / loop segments): free corridor between top bar and bottom band (topMargin 30dp), single line ellipsized, tap to stop; interval and loop are mutually exclusive and share the slot.
 - **Uniform 2x scale funnel**: `UiToken.SCALE = 2f`; every chrome dimension is authored at the original design value and multiplied through `UiToken.dp()/sp()`. All text uses `COMPLEX_UNIT_PX` — the cover panel has `font_scale=1.88`, so SP would be polluted by the system font scale a second time. Icon stroke widths, focus ring and spirit level scale with it; the composition grid is content, not chrome, and stays unscaled.
 - **In-view notices replace Toast**: `Toast.makeText` creates its own window outside the view tree, so it never inherits `root.rotation = 180f` and appeared upside down against the rotated UI. Notices are now a self-drawn TextView inside the root (near-solid dark fill, hairline stroke, rounded corners, 2x type, 2.2s auto fade-out), upright like everything else. "开始录像" / "录像已保存" / "已保存 IMG_…" verified upright on-device via screenshots.
 - **Tuning sheet**: opened by the gear/tune key; 9 option rows (quality / fps / stabilization / white balance / grid / level / interval / loop segment / loop budget). At 2x the content is ~1078px tall vs the 422px panel, so it lives in a fixed 660×390 `ScrollView` viewport with the background on the ScrollView so it covers the whole viewport. The 5 white-balance chips overflow the row width, so that row alone scrolls horizontally (`HorizontalScrollView` + fixed 88px chip cells). The sheet's `elevation` sits above all chrome so it behaves as a proper modal over the top bar and shutter band.

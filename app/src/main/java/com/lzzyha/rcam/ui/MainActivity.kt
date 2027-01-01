@@ -52,7 +52,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var infoLayer: View
     private lateinit var previewView: PreviewView
 
-    private lateinit var statusView: TextView
+    // Top-left status lamps: service / BLE remote / web console. Colored when live,
+    // gray otherwise; the ip:port line sits underneath them.
+    private lateinit var serviceIcon: GlyphView
+    private lateinit var remoteIcon: GlyphView
+    private lateinit var webIcon: GlyphView
+    private lateinit var ipView: TextView
     private lateinit var recBadge: TextView
     private lateinit var shutter: FrameLayout
     private lateinit var shutterGlyph: GlyphView
@@ -94,8 +99,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var loopBadge: TextView
 
     private lateinit var addressView: TextView
-    private lateinit var remoteChip: TextView
-    private lateinit var webChip: TextView
     private lateinit var hotspotView: TextView
     private lateinit var bleView: TextView
     private lateinit var errorView: TextView
@@ -285,13 +288,15 @@ class MainActivity : ComponentActivity() {
             },
         )
         // Interval-shooting counter, top-center under the level slot.
-        intervalBadge = text("", 12f, true, Gravity.CENTER).apply {
+        intervalBadge = text("", 11f, true, Gravity.CENTER).apply {
             setTextColor(UiToken.ACCENT)
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
                 setColor(UiToken.GLASS_HI)
             }
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = View.GONE
             isClickable = true
             setOnClickListener { stopInterval(); refreshShutterForMode() }   // tap the badge to stop
@@ -301,16 +306,18 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(62) },   // below the 120px top bar
+            ).apply { topMargin = dp(30) },   // corridor below the top bar, above the bottom band (~y140)
         )
         // Loop-recording badge: segment counter, tap to stop the whole loop.
-        loopBadge = text("", 12f, true, Gravity.CENTER).apply {
+        loopBadge = text("", 11f, true, Gravity.CENTER).apply {
             setTextColor(UiToken.REC)
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
                 setColor(UiToken.GLASS_HI)
             }
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = View.GONE
             isClickable = true
             setOnClickListener {
@@ -323,7 +330,7 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.TOP,
-            ).apply { topMargin = dp(92) },   // stacked under intervalBadge (62 + ~46px badge + gap)
+            ).apply { topMargin = dp(30) },   // same corridor slot as intervalBadge: the two never coexist
         )
         buildSettingsSheet()
         // At 2x the 9-row sheet exceeds the 422px panel height, so it lives in a
@@ -334,56 +341,43 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(dp(330), dp(195), Gravity.CENTER),
         )
 
-        // top bar: two stacked rows, buttons on the right spanning both.
-        // Row 1 = status line, row 2 = the two link chips. At 2x neither the chips
-        // beside three 96px buttons nor a second full-width bar fit without overlap
-        // (the mode strip starts ~113px from the top), so everything lives in one
-        // 120px bar: text column (weight 1) + torch/tune/gear column on the right.
+        // top bar: left = three status lamps (service / remote / web) with the
+        // ip:port line beneath them; right = torch/tune/gear keys. Lamps are
+        // colored when live and gray otherwise, replacing the old text chips.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            // Tight paddings at 2x: 10+8 design dp sides leaves 646px for content.
             setPadding(dp(10), dp(UiToken.S2), dp(8), dp(UiToken.S1))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(UiToken.SCRIM_TOP, 0x00000000),
             )
         }
-        statusView = text("正在启动…", 13f, true, Gravity.START).apply {
-            setTextColor(Color.WHITE)
+        serviceIcon = GlyphView(this).apply { kind = GlyphView.Kind.POWER }
+        remoteIcon = GlyphView(this).apply { kind = GlyphView.Kind.BT }
+        webIcon = GlyphView(this).apply { kind = GlyphView.Kind.WEB }
+        ipView = text("", 11f, false, Gravity.START).apply {
+            setTextColor(0xCCFFFFFF.toInt())
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(0, 0, 0, 0)
         }
-        remoteChip = linkChip()
-        webChip = linkChip()
-        // Explicit column width, not weight: a weighted child inside the WRAP_CONTENT
-        // top bar was re-measured against leftover space and the chip row collapsed.
-        // Pixel budget at 2x on the 682px panel: 40 left pad + 290 column + 96*3
-        // buttons + 16*2 inter-button margins + 32 right pad = 682 exactly. Chips
-        // ellipsize inside the column (maxLines=1), never wrap into vertical strips.
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(statusView, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
-            // EXACT chip widths (75 design dp = 150px each at 2x): WRAP_CONTENT
-            // chips inside this nested row kept getting re-measured at the leftover
-            // width (second chip collapsed to 64px). 150+12+150 = 312px fits the
-            // 320px column; text ellipsizes inside the chip, never wraps.
-            val linkRow = LinearLayout(this@MainActivity).apply {
+            val iconRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(remoteChip, LinearLayout.LayoutParams(dp(75), LinearLayout.LayoutParams.WRAP_CONTENT))
-                addView(webChip, LinearLayout.LayoutParams(dp(75), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    leftMargin = dp(6)
-                })
+                gravity = Gravity.CENTER_VERTICAL
+                addView(serviceIcon, LinearLayout.LayoutParams(dp(20), dp(20)))
+                addView(remoteIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { leftMargin = dp(10) })
+                addView(webIcon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { leftMargin = dp(10) })
             }
-            addView(linkRow, LinearLayout.LayoutParams(
+            addView(iconRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(3) })
+            ))
+            addView(ipView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) })
         }
-        // 160 design dp = 320px: 20 left pad + 320 column + 3*96 buttons + 2*8
-        // inter-button margins + 16 right pad = 640 <= 682. Chips (150px each) fit.
         top.addView(statusColumn, LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT))
 
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
@@ -432,25 +426,26 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
 
-        recBadge = text("● REC 00:00", 15f, true, Gravity.CENTER).apply {
+        recBadge = text("● REC 00:00", 12f, true, Gravity.CENTER).apply {
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
                 setColor(0x99C2185B.toInt())
             }
-            setPadding(dp(16), dp(6), dp(16), dp(6))
+            setPadding(dp(12), dp(3), dp(12), dp(3))
+            maxLines = 1
             visibility = View.GONE
         }
         val badgeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(62) }   // below the 120px top bar (was dp(22): hid under the status text)
+        ).apply { topMargin = dp(30) }   // free corridor below the top bar; bottom band now starts ~y140
         layer.addView(recBadge, badgeParams)
 
         // iPhone-style layout for the 682x422 cover panel: zoom pills stacked vertically
-        // on the right edge; bottom band = gallery thumb (left), swipeable mode strip
-        // (延时/视频/照片) above one unified shutter (center).
+        // on the right edge; bottom band = shutter (center, 60% size) with the swipeable
+        // mode strip (延时/视频/照片) as the bottom-most row; album stack bottom-left.
         zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -496,17 +491,18 @@ class MainActivity : ComponentActivity() {
         })
         thumbStack.addView(galleryThumb, FrameLayout.LayoutParams(dp(44), dp(44)))
 
-        // Bottom band with a scrim so the mode strip stays readable on bright scenes.
+        // Bottom band, two stacked rows: shutter (+caption) on top, the swipeable
+        // mode strip at the very bottom edge as its own full-width row. Album
+        // thumbnail floats bottom-left beside the strip; zoom pills stay right.
         val bottomPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(UiToken.S5), dp(UiToken.S2), dp(UiToken.S6), dp(UiToken.S3))
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(UiToken.S5), dp(UiToken.S2), dp(UiToken.S5), dp(2))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(UiToken.SCRIM_BOTTOM, 0x00000000),
             )
         }
-        bottomPanel.addView(thumbStack, LinearLayout.LayoutParams(dp(56), dp(52)))
 
         // Mode strip: swipe horizontally or tap a label. Order matches iPhone muscle
         // memory: 延时 — 视频 — 照片, photo selected by default.
@@ -581,7 +577,8 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             applyRipple(this)
         }
-        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
+        // 60% of the previous 60dp glyph / 68dp button (user request).
+        shutter.addView(shutterGlyph, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
         shutterLabel = text("", 12f, false, Gravity.CENTER).apply {
             setTextColor(0xF2FFFFFF.toInt())
             letterSpacing = 0.1f
@@ -590,26 +587,35 @@ class MainActivity : ComponentActivity() {
         val shutterColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(modeStrip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
-            addView(shutter, LinearLayout.LayoutParams(dp(68), dp(68)).apply { topMargin = dp(4) })
+            addView(shutter, LinearLayout.LayoutParams(dp(41), dp(41)))
             addView(shutterLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(2) })
+            ).apply { topMargin = dp(1) })
         }
-        // Center the shutter column in the space right of the gallery thumb.
-        val centerHolder = FrameLayout(this)
-        centerHolder.addView(shutterColumn, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
-        ))
-        bottomPanel.addView(centerHolder, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bottomPanel.addView(shutterColumn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        // Mode strip: its own row pinned to the bottom edge of the band.
+        bottomPanel.addView(modeStrip, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(2)
+        })
         layer.addView(
             bottomPanel,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM,
             ),
+        )
+        // Album stack floats bottom-left, left of the centered mode strip.
+        layer.addView(
+            thumbStack,
+            FrameLayout.LayoutParams(dp(56), dp(52), Gravity.START or Gravity.BOTTOM).apply {
+                leftMargin = dp(6)
+                bottomMargin = dp(2)
+            },
         )
 
         // Right edge: zoom pills stacked vertically. At 2x three 96px pills + gaps
@@ -638,40 +644,10 @@ class MainActivity : ComponentActivity() {
         return layer
     }
 
-    /** A small translucent pill behind one status line, so it stays readable on any scene. */
-    private fun linkChip(): TextView = TextView(this).apply {
-        setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 11f))
-        setTextColor(0xF2FFFFFF.toInt())
-        includeFontPadding = false
-        // Without maxLines the chip wrapped per-character when the row got squeezed
-        // (the "网页端" chip rendered as a vertical strip). One line, ellipsize instead.
-        maxLines = 1
-        ellipsize = android.text.TextUtils.TruncateAt.END
-        background = GradientDrawable().apply {
-            cornerRadius = dp(7).toFloat()
-            setColor(0x73000000)
-            setStroke(dp(1), 0x30FFFFFF)
-        }
-        setPadding(dp(8), dp(3), dp(8), dp(3))
-    }
-
-    /** 预览页的两枚状态胶囊：「遥控器：● 已连接」「网页端：● 已连接」。 */
+    /** 顶栏三枚状态图标：遥控器（蓝牙）/网页端，已连接彩色、否则灰。 */
     private fun refreshLink() {
-        fillChip(remoteChip, "遥控器", NodeState.remoteCount.value > 0)
-        fillChip(webChip, "网页端", WebPresence.active())
-    }
-
-    private fun fillChip(chip: TextView, label: String, on: Boolean) {
-        val sb = android.text.SpannableStringBuilder()
-        sb.append(label).append("：")
-        val start = sb.length
-        sb.append("● ")
-        sb.setSpan(
-            android.text.style.ForegroundColorSpan(if (on) 0xFF34D07A.toInt() else 0xFF7E7391.toInt()),
-            start, start + 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        sb.append(if (on) "已连接" else "未连接")
-        chip.text = sb
+        remoteIcon.tint = if (NodeState.remoteCount.value > 0) 0xFF5AB0FF.toInt() else 0xFF7E7391.toInt()
+        webIcon.tint = if (WebPresence.active()) UiToken.ACCENT else 0xFF7E7391.toInt()
     }
 
     /** Signature of the pill set currently built, so render() can skip needless rebuilds. */
@@ -1473,13 +1449,14 @@ class MainActivity : ComponentActivity() {
     private fun render() {
         val running = NodeState.running.value
         val saving = NodeState.recordingSaving.value
-        statusView.text = when {
+        ipView.text = when {
             saving -> "正在保存录像…"
             NodeState.recording.value -> "录制中"
-            running -> "服务运行中 · ${NodeState.ip.value}:${NodeState.port.value}"
+            running -> "${NodeState.ip.value}:${NodeState.port.value}"
             NodeState.starting.value -> "正在启动…"
             else -> "服务未启动"
         }
+        serviceIcon.tint = if (running) 0xFF34D07A.toInt() else 0xFF7E7391.toInt()
         refreshLink()
         if (running && !NodeState.recording.value) {
             runCatching { refreshZoomChips() }
@@ -2078,7 +2055,7 @@ class MainActivity : ComponentActivity() {
             root.addView(it, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(120) })   // mode strip top sits 111px from bottom; keep clear of it
+            ).apply { bottomMargin = dp(80) })   // above the shutter column; mode strip now owns the bottom edge
         }
         tv.text = message
         tv.animate().cancel()

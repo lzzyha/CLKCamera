@@ -16,7 +16,7 @@ import kotlin.math.sin
  */
 class GlyphView(context: Context) : View(context) {
 
-    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR }
+    enum class Kind { SHUTTER, RECORD, STOP, FLIP, FLASH, REMOTE, GEAR, POWER, BT, WEB }
 
     var kind: Kind = Kind.SHUTTER
         set(value) {
@@ -81,7 +81,45 @@ class GlyphView(context: Context) : View(context) {
             Kind.REMOTE -> drawRemote(canvas, cx, cy, r)
 
             Kind.GEAR -> drawGear(canvas, cx, cy, r)
+
+            Kind.POWER -> drawPower(canvas, cx, cy, r)
+
+            Kind.BT -> drawBt(canvas, cx, cy, r)
+
+            Kind.WEB -> drawWeb(canvas, cx, cy, r)
         }
+    }
+
+    /** Power symbol: open ring with a vertical stem — the service on/off lamp. */
+    private fun drawPower(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        ring.strokeWidth = r * 0.20f
+        rect.set(cx - r * 0.72f, cy - r * 0.72f, cx + r * 0.72f, cy + r * 0.72f)
+        canvas.drawArc(rect, -50f, 280f, false, ring)
+        canvas.drawLine(cx, cy - r * 0.92f, cx, cy - r * 0.08f, ring)
+    }
+
+    /** Bluetooth rune: spine + two chevrons, the remote-link lamp. */
+    private fun drawBt(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        ring.strokeWidth = r * 0.18f
+        val top = cy - r * 0.88f
+        val bot = cy + r * 0.88f
+        val mid = cy
+        val w = r * 0.52f
+        canvas.drawLine(cx, top, cx, bot, ring)
+        canvas.drawLine(cx, top, cx + w, mid - r * 0.44f, ring)
+        canvas.drawLine(cx + w, mid - r * 0.44f, cx - w, mid + r * 0.44f, ring)
+        canvas.drawLine(cx, bot, cx + w, mid + r * 0.44f, ring)
+        canvas.drawLine(cx + w, mid + r * 0.44f, cx - w, mid - r * 0.44f, ring)
+    }
+
+    /** Globe: circle + meridian ellipse + equator — the web-console lamp. */
+    private fun drawWeb(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        ring.strokeWidth = r * 0.16f
+        val rad = r * 0.82f
+        canvas.drawCircle(cx, cy, rad, ring)
+        rect.set(cx - rad * 0.45f, cy - rad, cx + rad * 0.45f, cy + rad)
+        canvas.drawOval(rect, ring)
+        canvas.drawLine(cx - rad, cy, cx + rad, cy, ring)
     }
 
     /** Android-style settings gear: teeth around a thick ring with a hollow centre. */
