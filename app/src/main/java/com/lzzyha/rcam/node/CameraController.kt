@@ -91,6 +91,14 @@ class CameraController(
     private val videoExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rcam-video").apply { isDaemon = true }
     }
+    /**
+     * The analyzer must not share [cameraExecutor] either: startRecording() runs on that
+     * thread and polls for analyzed frames, so an analyzer queued behind it can never run
+     * and every candidate would look "starved" (self-deadlock, not a HAL limit).
+     */
+    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rcam-analysis").apply { isDaemon = true }
+    }
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val orientation = DeviceOrientation(context)
@@ -122,8 +130,21 @@ class CameraController(
     var isSaving: Boolean = false
         private set
 
+    /**
+     * Whether the remote JPEG/MJPEG stream keeps producing frames during recording.
+     * False when the HAL refused the extra YUV stream next to VideoCapture; the web UI
+     * then shows the last frame plus a notice instead of pretending to be live.
+     */
+    @Volatile
+    var remotePreviewLive: Boolean = true
+        private set
+
     @Volatile
     private var lastFrameAt = 0L
+
+    /** Frames delivered to the remote sink; used to verify a stream is really flowing. */
+    @Volatile
+    private var analyzedFrames = 0L
 
     @Volatile
     var lastError: String = ""
@@ -470,6 +491,7 @@ class CameraController(
         orientation.stopTracking()
         cameraExecutor.shutdownNow()
         videoExecutor.shutdownNow()
+        analysisExecutor.shutdownNow()
     }
 
     /** Accelerometer orientation, mirrored for the front lens. */
@@ -566,13 +588,20 @@ class CameraController(
         video.targetRotation = captureRotation()
         android.util.Log.i("RCam-Camera", "record targetRotation=${video.targetRotation}, sensor=${orientation.sensorDegrees}")
 
-        // Swap ImageAnalysis/ImageCapture for VideoCapture; the preview keeps running.
+        // Swap ImageAnalysis/ImageCapture for VideoCapture; the local preview keeps running.
+        // Measured on this HAL (V2256A, cam0/cam1): adding any ImageAnalysis stream next to
+        // VideoCapture binds successfully but delivers ZERO analyzed frames — at 960/640/480
+        // wide, with or without Preview. Dropping Preview did not help either, and the
+        // 3-stream variant aborted a clip. So the remote JPEG/MJPEG preview legitimately
+        // pauses while recording; [remotePreviewLive] tells the web UI to say so instead of
+        // silently showing a stale frame.
         onMain {
             val uses = ArrayList<UseCase>()
             ensurePreview()?.let { uses.add(it) }
             uses.add(video)
             bindLocked(cameraProvider, uses, force = false)
         }
+        remotePreviewLive = false
         videoCapture = video
 
         val pending = video.output.prepareRecording(context, FileOutputOptions.Builder(target).build())
@@ -607,6 +636,7 @@ class CameraController(
             isRecording = false
             recording = null
             videoCapture = null
+            remotePreviewLive = true
             finalizeLatch.set(null)
             bindIdleInternal(force = false, fromStop = true)
             android.util.Log.i(
@@ -669,7 +699,7 @@ class CameraController(
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
         runCatching { analysis.setTargetResolution(Size(width, height)) }
-        return analysis.build().also { it.setAnalyzer(cameraExecutor) { image -> analyze(image) } }
+        return analysis.build().also { it.setAnalyzer(analysisExecutor) { image -> analyze(image) } }
     }
 
     fun bindIdle(force: Boolean = false) {
@@ -724,7 +754,7 @@ class CameraController(
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
-                fallbackAnalysis.setAnalyzer(cameraExecutor) { image -> analyze(image) }
+                fallbackAnalysis.setAnalyzer(analysisExecutor) { image -> analyze(image) }
                 val uses = ArrayList<UseCase>()
                 ensurePreview()?.let { uses.add(it) }
                 uses.add(fallbackAnalysis)
@@ -866,6 +896,7 @@ class CameraController(
             yuv.compressToJpeg(Rect(0, 0, image.width, image.height), PREVIEW_QUALITY, raw)
             val frame = transform(raw.toByteArray(), image.imageInfo.rotationDegrees, settings.previewWidth)
             frameSink(frame)
+            analyzedFrames++
         } catch (t: Throwable) {
             lastError = "analysis: ${t.message}"
             errorSink(lastError)

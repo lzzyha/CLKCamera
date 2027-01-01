@@ -78,7 +78,7 @@ class ApiRoutes(
                     "ip" to info.ip,
                     "wifiMode" to info.wifiMode,
                     "ssid" to info.ssid,
-                    "capabilities" to Json.rawArr(listOf("preview", "photo", "video", "gallery", "settings", "hotspot", "delete")),
+                    "capabilities" to Json.rawArr(listOf("preview", "photo", "video", "gallery", "settings", "hotspot", "delete", "zoom", "focus", "ev", "interval", "loop")),
                 ))
             }
         }
@@ -143,7 +143,137 @@ class ApiRoutes(
                     "lastError" to s.lastError,
                     "remoteCount" to s.remoteCount,
                     "galleryAvailable" to backend.galleryAvailable(),
+                    "loopActive" to s.loopActive,
+                    "loopSegments" to s.loopSegments,
+                    "loopSec" to s.loopSec,
+                    "intervalActive" to backend.intervalActive(),
+                    "intervalCount" to backend.intervalCount(),
+                    "previewLive" to s.previewLive,
                 ))
+            }
+        }
+
+        // ---- remote camera controls: zoom / focus / EV / overlays / interval / loop ----
+
+        router.get("/api/v1/camera") { req, _ ->
+            authed(req) {
+                val (zMin, zMax) = backend.zoomRange()
+                val (evMin, evMax) = backend.evRange()
+                HttpResponse.json(200, Json.obj(
+                    "zoom" to backend.currentZoom(),
+                    "zoomMin" to zMin,
+                    "zoomMax" to zMax,
+                    "ev" to backend.currentEv(),
+                    "evMin" to evMin,
+                    "evMax" to evMax,
+                    "focusLocked" to backend.focusLocked(),
+                    "grid" to backend.gridOn(),
+                    "level" to backend.levelOn(),
+                    "intervalActive" to backend.intervalActive(),
+                    "intervalCount" to backend.intervalCount(),
+                    "loopActive" to backend.loopActive(),
+                    "loopSegments" to backend.loopSegments(),
+                ))
+            }
+        }
+
+        router.post("/api/v1/zoom") { req, _ ->
+            authed(req) {
+                val body = JsonParse.flatObject(req.bodyText())
+                val ratio = (body["ratio"] ?: req.param("ratio"))?.toFloatOrNull()
+                    ?: return@authed HttpResponse.error(400, "bad_request", "ratio required")
+                if (backend.setZoom(ratio)) {
+                    HttpResponse.json(200, Json.obj("zoom" to backend.currentZoom()))
+                } else HttpResponse.error(409, "zoom_failed", "camera busy or zoom unavailable")
+            }
+        }
+
+        router.post("/api/v1/focus") { req, _ ->
+            authed(req) {
+                val body = JsonParse.flatObject(req.bodyText())
+                val x = (body["x"] ?: req.param("x"))?.toFloatOrNull()
+                val y = (body["y"] ?: req.param("y"))?.toFloatOrNull()
+                if (x == null || y == null) {
+                    return@authed HttpResponse.error(400, "bad_request", "x and y (0..1) required")
+                }
+                val lock = (body["lock"] ?: req.param("lock"))?.toBooleanStrictOrNull() ?: false
+                if (backend.focusAt(x, y, lock)) {
+                    HttpResponse.json(200, Json.obj("focused" to true, "locked" to backend.focusLocked()))
+                } else HttpResponse.error(409, "focus_failed", "camera busy or focus unavailable")
+            }
+        }
+
+        router.post("/api/v1/focus/cancel") { req, _ ->
+            authed(req) {
+                backend.cancelFocus()
+                HttpResponse.json(200, Json.obj("locked" to false))
+            }
+        }
+
+        router.post("/api/v1/ev") { req, _ ->
+            authed(req) {
+                val body = JsonParse.flatObject(req.bodyText())
+                val ev = (body["ev"] ?: req.param("ev"))?.toFloatOrNull()
+                    ?: return@authed HttpResponse.error(400, "bad_request", "ev required")
+                if (backend.setEv(ev)) {
+                    HttpResponse.json(200, Json.obj("ev" to backend.currentEv()))
+                } else HttpResponse.error(409, "ev_failed", "exposure compensation unavailable")
+            }
+        }
+
+        router.post("/api/v1/overlay") { req, _ ->
+            authed(req) {
+                val body = JsonParse.flatObject(req.bodyText())
+                body["grid"]?.toBooleanStrictOrNull()?.let { backend.setGridOn(it) }
+                body["level"]?.toBooleanStrictOrNull()?.let { backend.setLevelOn(it) }
+                HttpResponse.json(200, Json.obj("grid" to backend.gridOn(), "level" to backend.levelOn()))
+            }
+        }
+
+        router.post("/api/v1/interval/start") { req, _ ->
+            authed(req) {
+                val body = JsonParse.flatObject(req.bodyText())
+                val sec = (body["sec"] ?: req.param("sec"))?.toIntOrNull()
+                    ?: backend.settings().intervalSec.takeIf { it > 0 } ?: 5
+                if (backend.loopActive()) {
+                    return@authed HttpResponse.error(409, "busy", "循环录像进行中")
+                }
+                if (backend.startInterval(sec)) {
+                    HttpResponse.json(200, Json.obj("intervalActive" to true, "sec" to sec.coerceIn(2, 3600)))
+                } else HttpResponse.error(409, "busy", "camera unavailable")
+            }
+        }
+
+        router.post("/api/v1/interval/stop") { req, _ ->
+            authed(req) {
+                backend.stopInterval()
+                HttpResponse.json(200, Json.obj("intervalActive" to false))
+            }
+        }
+
+        router.post("/api/v1/loop/start") { req, _ ->
+            authed(req) {
+                if (backend.settings().loopSec <= 0) {
+                    return@authed HttpResponse.error(400, "loop_off", "先在设置里把 loopSec 设为分段秒数（如 60）")
+                }
+                if (backend.status().state == "recording") {
+                    return@authed HttpResponse.error(409, "busy", "已在录像中")
+                }
+                backend.stopInterval()
+                if (backend.startLoop()) {
+                    HttpResponse.json(200, Json.obj(
+                        "loopActive" to true,
+                        "loopSec" to backend.settings().loopSec,
+                        "loopMaxMb" to backend.settings().loopMaxMb,
+                    ))
+                } else HttpResponse.error(409, "busy", "camera unavailable")
+            }
+        }
+
+        router.post("/api/v1/loop/stop") { req, _ ->
+            authed(req) {
+                backend.stopLoop()
+                HttpResponse.json(200, Json.obj("loopActive" to false, "segments" to backend.loopSegments()))
             }
         }
 
@@ -351,6 +481,12 @@ class ApiRoutes(
                     previewFps = body["previewFps"]?.toIntOrNull() ?: current.previewFps,
                     previewWidth = body["previewWidth"]?.toIntOrNull() ?: current.previewWidth,
                     recordAudio = body["recordAudio"]?.toBooleanStrictOrNull() ?: current.recordAudio,
+                    videoFps = body["videoFps"]?.toIntOrNull() ?: current.videoFps,
+                    stabilization = body["stabilization"]?.toBooleanStrictOrNull() ?: current.stabilization,
+                    whiteBalance = body["whiteBalance"] ?: current.whiteBalance,
+                    intervalSec = body["intervalSec"]?.toIntOrNull() ?: current.intervalSec,
+                    loopSec = body["loopSec"]?.toIntOrNull() ?: current.loopSec,
+                    loopMaxMb = body["loopMaxMb"]?.toIntOrNull() ?: current.loopMaxMb,
                 ).sanitized()
                 backend.updateSettings(updated)
                 HttpResponse.json(200, updated.toJson())

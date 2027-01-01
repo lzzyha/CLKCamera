@@ -50,6 +50,7 @@ button[disabled]{opacity:.45}
 .live img{width:100%;height:100%;object-fit:cover}
 .rec{position:absolute;top:10px;left:10px;background:rgba(200,20,60,.85);padding:5px 10px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:1px}
 .stat{font-size:12px;color:#a496bd;margin:6px 2px 12px}
+.paused{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);background:rgba(20,10,36,.88);border:1px solid #4a3670;color:#ffc857;padding:6px 14px;border-radius:999px;font-size:12px;white-space:nowrap}
 .galleryHead{display:flex;justify-content:space-between;align-items:baseline;margin:16px 2px 8px;font-weight:600}
 .muted{font-weight:400;color:#8d7fa8;font-size:12px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
@@ -66,6 +67,12 @@ a.link{display:flex;align-items:center;justify-content:center;text-decoration:no
 .cell .tick{position:absolute;left:6px;top:6px;width:22px;height:22px;border-radius:999px;border:2px solid rgba(255,255,255,.85);background:rgba(0,0,0,.35);color:#fff;font-size:13px;line-height:18px;text-align:center;display:none}
 .cell.sel .tick{display:block;background:#e0399b;border-color:#fff}
 button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;background:#241540;color:#c9b8e6;font-weight:500}
+button.chip{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;background:#241540;color:#c9b8e6;font-weight:500}
+button.chip.on{background:#ffc857;color:#241540;font-weight:700}
+.row.small span.pills{display:flex;gap:6px;flex-wrap:wrap;flex:1}
+#tune .row.small{gap:8px;flex-wrap:wrap}
+#tune .row.small>span:first-child{flex:0 0 64px;color:#a496bd}
+input[type=range]{accent-color:#ffc857}
 .galleryHead .tools{display:flex;align-items:center;gap:8px}
 .selbar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px;background:rgba(30,17,52,.97);border:1px solid #4a3670;border-radius:16px;padding:10px;z-index:60}
 .selbar button{flex:1;padding:12px 6px;font-size:14px}
@@ -84,6 +91,7 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
   <div class="live">
     <img id="live" alt="实时预览">
     <div id="recBadge" class="rec hidden">REC 00:00</div>
+    <div id="pausedBadge" class="paused hidden">录像中 · 预览暂停</div>
   </div>
   <div class="row">
     <button id="shoot" class="primary big">拍照</button>
@@ -93,6 +101,25 @@ button.mini{flex:0 0 auto;padding:7px 12px;font-size:12px;border-radius:999px;ba
   <div class="row small">
     <label>帧率 <select id="fps"><option>5</option><option selected>10</option><option>15</option><option>20</option></select></label>
     <button id="refresh" class="ghost">刷新</button>
+    <button id="tuneToggle" class="ghost">调校 ▾</button>
+  </div>
+  <div id="tune" class="card hidden">
+    <div class="hint">点预览画面 = 对焦测光 · 长按画面 = 锁定曝光对焦</div>
+    <div class="row small"><span>变焦</span><span id="zoomBtns" class="pills"></span></div>
+    <div class="row small">
+      <span>曝光 <b id="evVal">0</b></span>
+      <input id="ev" type="range" min="-2" max="2" step="0.5" value="0" style="flex:1">
+      <button id="focusCancel" class="mini">解除对焦锁定</button>
+    </div>
+    <div class="row small"><span>画质</span><span id="qBtns" class="pills"></span></div>
+    <div class="row small"><span>录像帧率</span><span id="vfBtns" class="pills"></span></div>
+    <div class="row small"><span>防抖</span><span id="stabBtns" class="pills"></span></div>
+    <div class="row small"><span>白平衡</span><span id="wbBtns" class="pills"></span></div>
+    <div class="row small"><span>网格</span><span id="gridBtns" class="pills"></span><span>水平仪</span><span id="levelBtns" class="pills"></span></div>
+    <div class="row small"><span>延时间隔</span><span id="tlBtns" class="pills"></span><button id="tlToggle" class="mini">开始延时</button></div>
+    <div class="row small"><span>循环分段</span><span id="loopBtns" class="pills"></span></div>
+    <div class="row small"><span>循环容量</span><span id="quotaBtns" class="pills"></span><button id="loopToggle" class="mini">开始循环</button></div>
+    <div id="loopStat" class="hint"></div>
   </div>
   <div class="galleryHead"><span>相册</span><span class="tools"><span id="count" class="muted"></span><button id="selMode" class="mini">多选</button></span></div>
   <div id="ghint" class="hint hidden">现在只显示本机拍的。到相机 App 里允许「照片和视频」权限，这里就会列出整个图库。</div>
@@ -137,6 +164,11 @@ var recStartAt = 0;
 var statusTimer = null;
 var recTimer = null;
 var currentId = '';
+var tuneOpen = false;
+var pollTick = 0;
+var tuneSettings = null;
+var tuneCamera = null;
+var tuneBusy = false;
 
 function el(id){ return document.getElementById(id); }
 function toast(msg){
@@ -208,6 +240,9 @@ function schedulePreview(delay){
 function loadPreview(){
   if (!token) return;
   if (el('main').classList.contains('hidden')) return;
+  // No point hammering the node while its encoder owns the sensor: poll slowly and let
+  // the paused badge explain the still frame. Normal cadence resumes the moment it stops.
+  if (!el('pausedBadge').classList.contains('hidden')) { schedulePreview(2500); return; }
   var url = mediaUrl('/api/v1/preview.jpg?ts=' + Date.now(), true);
   var probe = new Image();
   probe.onload = function(){
@@ -224,20 +259,40 @@ function cleanUrl(){
 function pollStatus(){
   api('/api/v1/status').then(function(r){ return r.json(); }).then(function(s){
     var rec = s.state === 'recording';
-    el('recBtn').textContent = rec ? '停止录像' : '开始录像';
-    el('recBtn').className = rec ? 'primary big' : 'big';
-    el('recBadge').classList.toggle('hidden', !rec);
-    if (rec) {
-      recStartAt = Date.now() - (s.recordingMs || 0);
-      tickRec();
-    } else {
+    var looping = !!s.loopActive;
+    var timing = !!s.intervalActive;
+    el('shoot').disabled = looping;
+    el('recBtn').textContent = looping ? '停止循环' : (rec ? '停止录像' : '开始录像');
+    el('recBtn').className = (rec || looping) ? 'primary big' : 'big';
+    if (looping) {
+      el('recBadge').classList.remove('hidden');
+      el('recBadge').textContent = '循环 · ' + (s.loopSegments || 0) + ' 段';
       clearInterval(recTimer);
       recTimer = null;
+    } else {
+      el('recBadge').classList.toggle('hidden', !rec);
+      if (rec) {
+        recStartAt = Date.now() - (s.recordingMs || 0);
+        tickRec();
+      } else {
+        clearInterval(recTimer);
+        recTimer = null;
+      }
     }
+    // This HAL pauses the remote JPEG stream while the encoder owns the sensor.
+    // Say so instead of leaving a stale frame that looks live.
+    var paused = (rec || looping) && s.previewLive === false;
+    el('pausedBadge').classList.toggle('hidden', !paused);
+    el('loopStat').textContent = looping
+      ? ('循环中 · 每段 ' + s.loopSec + 's · 已存 ' + (s.loopSegments || 0) + ' 段，存满自动覆盖最旧')
+      : (timing ? ('延时中 · 已拍 ' + (s.intervalCount || 0) + ' 张') : '');
+    el('tlToggle').textContent = timing ? '停止延时' : '开始延时';
+    el('loopToggle').textContent = looping ? '停止循环' : '开始循环';
+    if (tuneOpen && (++pollTick % 3 === 0)) refreshCam();
     var parts = [];
     if (s.battery >= 0) parts.push('电量 ' + s.battery + '%');
     if (s.storageFreeBytes) parts.push('剩余 ' + (s.storageFreeBytes / 1073741824).toFixed(1) + ' GB');
-    parts.push(rec ? '正在录像' : '待机');
+    parts.push(looping ? '循环录像' : (timing ? '延时拍摄' : (rec ? '正在录像' : '待机')));
     if (s.lastError) parts.push(s.lastError);
     el('ghint').classList.toggle('hidden', s.galleryAvailable !== false);
     el('stat').textContent = parts.join(' · ');
@@ -268,14 +323,21 @@ function shoot(){
   }).then(function(){ el('shoot').disabled = false; });
 }
 function toggleRecord(){
-  var recording = el('recBtn').textContent === '停止录像';
-  var path = recording ? '/api/v1/record/stop' : '/api/v1/record/start';
-  api(path, {method: 'POST'}).then(function(r){
-    if (!r.ok) throw new Error('fail');
-    toast(recording ? '已保存录像' : '开始录像');
+  var label = el('recBtn').textContent;
+  var path = label === '停止循环' ? '/api/v1/loop/stop'
+    : (label === '停止录像' ? '/api/v1/record/stop' : '/api/v1/record/start');
+  var stopping = path !== '/api/v1/record/start';
+  api(path, {method: 'POST'}).then(function(r){ return r.json(); }).then(function(j){
+    if (j.error) throw j.error;
+    toast(stopping ? '已停止' : '开始录像');
     pollStatus();
-    if (recording) loadMedia(true);
-  }).catch(function(){ toast('操作失败，稍后再试'); });
+    if (stopping) loadMedia(true);
+  }).catch(function(e){ toast((e && e.message) || '操作失败，稍后再试'); });
+}
+function errOf(j){ return (j && j.error && j.error.message) || '操作失败'; }
+function postJson(path, obj){
+  return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(obj || {})})
+    .then(function(r){ return r.json(); });
 }
 function loadMedia(reset){
   if (reset) { offset = 0; items = []; el('grid').innerHTML = ''; }
@@ -440,6 +502,211 @@ function deleteCurrent(){
     loadMedia(true);
   }).catch(function(){ toast('删除失败'); });
 }
+
+/* ---------- tuning panel: zoom / focus / EV / recording settings / loop ---------- */
+function markChip(id, value){
+  var box = el(id);
+  if (!box) return;
+  var nodes = box.querySelectorAll('.chip');
+  for (var i = 0; i < nodes.length; i++) {
+    nodes[i].classList.toggle('on', nodes[i].dataset.v === String(value));
+  }
+}
+function chipGroup2(id, opts, current, onPick){
+  var box = el(id);
+  if (!box) return;
+  box.innerHTML = '';
+  opts.forEach(function(o){
+    var b = document.createElement('button');
+    b.className = 'chip' + (String(o.v) === String(current) ? ' on' : '');
+    b.textContent = o.t;
+    b.dataset.v = o.v;
+    b.onclick = function(){ onPick(o.v); };
+    box.appendChild(b);
+  });
+}
+function loadTune(){
+  if (tuneBusy) return;
+  tuneBusy = true;
+  Promise.all([
+    api('/api/v1/settings').then(function(r){ return r.json(); }),
+    api('/api/v1/camera').then(function(r){ return r.json(); })
+  ]).then(function(a){
+    tuneSettings = a[0];
+    tuneCamera = a[1];
+    renderTune();
+  }).catch(function(){}).then(function(){ tuneBusy = false; });
+}
+function refreshCam(){
+  api('/api/v1/camera').then(function(r){ return r.json(); }).then(function(c){
+    tuneCamera = c;
+    renderZoom();
+    if (!evDragging) syncEv(c);
+  }).catch(function(){});
+}
+function renderZoom(){
+  var c = tuneCamera;
+  if (!c) return;
+  var targets = [];
+  if (c.zoomMin < 0.95) targets.push(Math.round(c.zoomMin * 10) / 10);
+  targets.push(1);
+  if (c.zoomMax >= 1.9) targets.push(2);
+  var cur = c.zoom;
+  var nearest = targets[0];
+  targets.forEach(function(t){ if (Math.abs(t - cur) < Math.abs(nearest - cur)) nearest = t; });
+  chipGroup2('zoomBtns', targets.map(function(t){
+    return {v: t, t: (t === Math.round(t) ? t : t.toFixed(1)) + 'x'};
+  }), nearest, function(v){
+    postJson('/api/v1/zoom', {ratio: v}).then(function(j){
+      if (j.error) { toast(errOf(j)); return; }
+      refreshCam();
+    }).catch(function(){ toast('变焦失败'); });
+  });
+}
+var evDragging = false;
+function syncEv(c){
+  var r = el('ev');
+  r.min = c.evMin;
+  r.max = c.evMax;
+  r.disabled = (c.evMin === c.evMax);
+  r.value = c.ev;
+  el('evVal').textContent = (c.ev > 0 ? '+' : '') + c.ev;
+  el('focusCancel').textContent = c.focusLocked ? '已锁定 · 点按解除' : '解除对焦锁定';
+}
+function renderTune(){
+  var s = tuneSettings, c = tuneCamera;
+  if (!s || !c) return;
+  renderZoom();
+  syncEv(c);
+  chipGroup2('qBtns', [{v: 'HD', t: '720p'}, {v: 'FHD', t: '1080p'}, {v: 'UHD', t: '4K'}], s.videoQuality, function(v){ putSetting({videoQuality: v}); });
+  chipGroup2('vfBtns', [{v: 30, t: '30fps'}, {v: 60, t: '60fps'}], s.videoFps, function(v){ putSetting({videoFps: v}); });
+  chipGroup2('stabBtns', [{v: true, t: '开'}, {v: false, t: '关'}], s.stabilization, function(v){ putSetting({stabilization: v}); });
+  chipGroup2('wbBtns', [{v: 'AUTO', t: '自动'}, {v: 'DAYLIGHT', t: '日光'}, {v: 'CLOUDY', t: '阴天'}, {v: 'INCANDESCENT', t: '白炽'}, {v: 'FLUORESCENT', t: '荧光'}], s.whiteBalance, function(v){ putSetting({whiteBalance: v}); });
+  chipGroup2('gridBtns', [{v: true, t: '开'}, {v: false, t: '关'}], c.grid, function(v){ postOverlay({grid: v}); });
+  chipGroup2('levelBtns', [{v: true, t: '开'}, {v: false, t: '关'}], c.level, function(v){ postOverlay({level: v}); });
+  chipGroup2('tlBtns', [{v: 2, t: '2s'}, {v: 5, t: '5s'}, {v: 10, t: '10s'}, {v: 30, t: '30s'}], Math.max(2, s.intervalSec), function(v){
+    putSetting({intervalSec: v});
+    if (c.intervalActive) postJson('/api/v1/interval/start', {sec: v}).catch(function(){});
+  });
+  chipGroup2('loopBtns', [{v: 0, t: '关'}, {v: 60, t: '1分'}, {v: 180, t: '3分'}, {v: 300, t: '5分'}], s.loopSec, function(v){
+    putSetting({loopSec: v});
+    if (v === 0 && c.loopActive) postJson('/api/v1/loop/stop', {}).catch(function(){});
+  });
+  chipGroup2('quotaBtns', [{v: 1024, t: '1GB'}, {v: 2048, t: '2GB'}, {v: 4096, t: '4GB'}, {v: 8192, t: '8GB'}], s.loopMaxMb, function(v){ putSetting({loopMaxMb: v}); });
+  el('tlToggle').textContent = c.intervalActive ? '停止延时' : '开始延时';
+  el('loopToggle').textContent = c.loopActive ? '停止循环' : '开始循环';
+}
+function putSetting(obj){
+  api('/api/v1/settings', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(obj)})
+    .then(function(r){ return r.json(); })
+    .then(function(s){
+      if (s.error) { toast(errOf(s)); return; }
+      tuneSettings = s;
+      renderTune();
+      toast('已应用');
+    }).catch(function(){ toast('设置失败'); });
+}
+function postOverlay(obj){
+  postJson('/api/v1/overlay', obj).then(function(j){
+    if (j.error) { toast(errOf(j)); return; }
+    tuneCamera.grid = j.grid;
+    tuneCamera.level = j.level;
+    markChip('gridBtns', j.grid);
+    markChip('levelBtns', j.level);
+    toast('已应用');
+  }).catch(function(){ toast('设置失败'); });
+}
+el('tuneToggle').onclick = function(){
+  tuneOpen = !tuneOpen;
+  el('tune').classList.toggle('hidden', !tuneOpen);
+  el('tuneToggle').textContent = tuneOpen ? '调校 ▴' : '调校 ▾';
+  if (tuneOpen) loadTune();
+};
+el('ev').addEventListener('input', function(){
+  evDragging = true;
+  var v = parseFloat(el('ev').value);
+  el('evVal').textContent = (v > 0 ? '+' : '') + v;
+});
+el('ev').addEventListener('change', function(){
+  evDragging = false;
+  var v = parseFloat(el('ev').value);
+  postJson('/api/v1/ev', {ev: v}).then(function(j){
+    if (j.error) { toast(errOf(j)); refreshCam(); return; }
+    el('evVal').textContent = (j.ev > 0 ? '+' : '') + j.ev;
+  }).catch(function(){ toast('曝光调节失败'); });
+});
+el('focusCancel').onclick = function(){
+  postJson('/api/v1/focus/cancel', {}).then(function(){
+    toast('已解除对焦锁定');
+    refreshCam();
+  }).catch(function(){ toast('操作失败'); });
+};
+el('tlToggle').onclick = function(){
+  var active = el('tlToggle').textContent === '停止延时';
+  var path = active ? '/api/v1/interval/stop' : '/api/v1/interval/start';
+  var body = active ? {} : {sec: tuneSettings ? Math.max(2, tuneSettings.intervalSec) : 5};
+  postJson(path, body).then(function(j){
+    if (j.error) { toast(errOf(j)); return; }
+    toast(active ? '已停止延时' : '开始延时拍摄');
+    loadTune();
+    pollStatus();
+  }).catch(function(){ toast('操作失败'); });
+};
+el('loopToggle').onclick = function(){
+  var active = el('loopToggle').textContent === '停止循环';
+  var path = active ? '/api/v1/loop/stop' : '/api/v1/loop/start';
+  postJson(path, {}).then(function(j){
+    if (j.error) { toast(errOf(j)); return; }
+    toast(active ? '已停止循环' : '开始循环录像');
+    loadTune();
+    pollStatus();
+    if (active) loadMedia(true);
+  }).catch(function(){ toast('操作失败'); });
+};
+/* Tap the preview to focus/meter; long-press locks AE/AF. Coordinates are normalized
+   against the displayed image, which the node maps onto the sensor. */
+(function(){
+  var live = el('live');
+  var pressTimer = null, longFired = false, sx = 0, sy = 0;
+  function point(e){
+    var r = live.getBoundingClientRect();
+    var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+    return {x: (t.clientX - r.left) / r.width, y: (t.clientY - r.top) / r.height};
+  }
+  function sendFocus(p, lock){
+    postJson('/api/v1/focus', {x: Math.max(0, Math.min(1, p.x)), y: Math.max(0, Math.min(1, p.y)), lock: lock})
+      .then(function(j){
+        if (j.error) { toast(errOf(j)); return; }
+        toast(lock ? '已锁定曝光对焦' : '对焦测光');
+        refreshCam();
+      }).catch(function(){ toast('对焦失败'); });
+  }
+  live.addEventListener('touchstart', function(e){
+    if (!e.touches || e.touches.length !== 1) return;
+    longFired = false;
+    var p = point(e);
+    sx = p.x; sy = p.y;
+    pressTimer = setTimeout(function(){ longFired = true; sendFocus(p, true); }, 550);
+  }, {passive: true});
+  live.addEventListener('touchmove', function(e){
+    if (!pressTimer) return;
+    var p = point(e);
+    if (Math.abs(p.x - sx) > 0.04 || Math.abs(p.y - sy) > 0.04) {
+      clearTimeout(pressTimer); pressTimer = null;
+    }
+  }, {passive: true});
+  live.addEventListener('touchend', function(e){
+    if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+    if (longFired) { longFired = false; return; }
+    if (!e.changedTouches || !e.changedTouches.length) return;
+    sendFocus(point(e), false);
+  }, {passive: true});
+  live.addEventListener('click', function(e){
+    if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
+    sendFocus(point(e), false);
+  });
+  live.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+})();
 
 el('shoot').onclick = shoot;
 el('recBtn').onclick = toggleRecord;

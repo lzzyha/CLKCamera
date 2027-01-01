@@ -22,6 +22,22 @@ class ApiRoutesTest {
     private class FakeBackend(val root: File) : NodeBackend {
         var recording = false
         var settingsValue = NodeSettings()
+        // Remote-control state, so the new routes can be exercised without a camera.
+        var zoom = 1f
+        var zoomMin = 0.6f
+        var zoomMax = 8f
+        var ev = 0f
+        var evMin = -2f
+        var evMax = 2f
+        var focusLocked = false
+        var focusPoint: Pair<Float, Float>? = null
+        var grid = false
+        var level = false
+        var intervalRunning = false
+        var intervalSecUsed = 0
+        var shots = 0
+        var looping = false
+        var segments = 0
         private var seq = 0L
         private val frameBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())
         private val files = LinkedHashMap<String, File>()
@@ -54,7 +70,63 @@ class ApiRoutesTest {
             storageFreeBytes = 123456789,
             previewFrames = seq,
             lastError = "",
+            loopActive = looping,
+            loopSegments = segments,
+            loopSec = settingsValue.loopSec,
         )
+
+        override fun zoomRange() = zoomMin to zoomMax
+        override fun currentZoom() = zoom
+        override fun setZoom(ratio: Float): Boolean {
+            zoom = ratio.coerceIn(zoomMin, zoomMax)
+            return true
+        }
+
+        override fun evRange() = evMin to evMax
+        override fun currentEv() = ev
+        override fun setEv(value: Float): Boolean {
+            ev = value.coerceIn(evMin, evMax)
+            return true
+        }
+
+        override fun focusAt(x: Float, y: Float, lock: Boolean): Boolean {
+            focusPoint = x to y
+            focusLocked = lock
+            return true
+        }
+
+        override fun cancelFocus(): Boolean {
+            focusLocked = false
+            return true
+        }
+
+        override fun focusLocked() = focusLocked
+        override fun gridOn() = grid
+        override fun setGridOn(on: Boolean) { grid = on }
+        override fun levelOn() = level
+        override fun setLevelOn(on: Boolean) { level = on }
+
+        override fun startInterval(sec: Int): Boolean {
+            if (looping) return false
+            intervalRunning = true
+            intervalSecUsed = sec
+            return true
+        }
+
+        override fun stopInterval() { intervalRunning = false }
+        override fun intervalActive() = intervalRunning
+        override fun intervalCount() = shots
+
+        override fun startLoop(): Boolean {
+            if (recording || settingsValue.loopSec <= 0) return false
+            looping = true
+            intervalRunning = false
+            return true
+        }
+
+        override fun stopLoop() { looping = false }
+        override fun loopActive() = looping
+        override fun loopSegments() = segments
 
         override fun currentFrame(): Frame = Frame(frameBytes, ++seq)
 
@@ -327,6 +399,155 @@ class ApiRoutesTest {
         assertTrue(reply.text.contains("/api/v1/preview.jpg"))
         assertTrue(reply.text.contains("CLK遥控相机"))
         assertTrue(!reply.text.contains("http://cdn"))
+    }
+
+    // ---- remote controls: zoom / focus / EV / overlays ----
+
+    @Test
+    fun cameraEndpointReportsControlState() {
+        val token = pair()
+        backend.zoom = 0.6f
+        backend.ev = 1f
+        backend.grid = true
+        val reply = call("GET", "/api/v1/camera", token = token)
+        assertEquals(200, reply.status)
+        assertTrue(reply.text.contains("\"zoomMin\":0.6"))
+        assertTrue(reply.text.contains("\"zoomMax\":8.0"))
+        assertTrue(reply.text.contains("\"evMin\":-2.0"))
+        assertTrue(reply.text.contains("\"grid\":true"))
+        assertTrue(reply.text.contains("\"loopActive\":false"))
+    }
+
+    @Test
+    fun zoomFocusAndEvRoutesDriveBackend() {
+        val token = pair()
+        val z = call("POST", "/api/v1/zoom", token = token, body = """{"ratio":2}""")
+        assertEquals(200, z.status)
+        assertEquals(2f, backend.zoom)
+        assertEquals(400, call("POST", "/api/v1/zoom", token = token, body = "{}").status)
+
+        val f = call("POST", "/api/v1/focus", token = token, body = """{"x":0.25,"y":0.75,"lock":true}""")
+        assertEquals(200, f.status)
+        assertTrue(f.text.contains("\"locked\":true"))
+        assertEquals(0.25f to 0.75f, backend.focusPoint)
+        assertTrue(backend.focusLocked)
+        assertEquals(400, call("POST", "/api/v1/focus", token = token, body = """{"x":0.5}""").status)
+
+        val cancel = call("POST", "/api/v1/focus/cancel", token = token)
+        assertEquals(200, cancel.status)
+        assertTrue(!backend.focusLocked)
+
+        val e = call("POST", "/api/v1/ev", token = token, body = """{"ev":-1.5}""")
+        assertEquals(200, e.status)
+        assertEquals(-1.5f, backend.ev)
+        assertEquals(400, call("POST", "/api/v1/ev", token = token, body = "{}").status)
+    }
+
+    @Test
+    fun overlayRoutePersistsGridAndLevel() {
+        val token = pair()
+        val reply = call("POST", "/api/v1/overlay", token = token, body = """{"grid":true,"level":true}""")
+        assertEquals(200, reply.status)
+        assertTrue(reply.text.contains("\"grid\":true"))
+        assertTrue(reply.text.contains("\"level\":true"))
+        assertTrue(backend.grid && backend.level)
+        call("POST", "/api/v1/overlay", token = token, body = """{"grid":false}""")
+        assertTrue(!backend.grid)
+        assertTrue("level untouched", backend.level)
+    }
+
+    // ---- interval shooting ----
+
+    @Test
+    fun intervalStartStopAndStatus() {
+        val token = pair()
+        val start = call("POST", "/api/v1/interval/start", token = token, body = """{"sec":5}""")
+        assertEquals(200, start.status)
+        assertTrue(backend.intervalRunning)
+        assertEquals(5, backend.intervalSecUsed)
+        val status = call("GET", "/api/v1/status", token = token)
+        assertTrue(status.text.contains("\"intervalActive\":true"))
+        val stop = call("POST", "/api/v1/interval/stop", token = token)
+        assertEquals(200, stop.status)
+        assertTrue(!backend.intervalRunning)
+    }
+
+    @Test
+    fun intervalFallsBackToSavedSetting() {
+        val token = pair()
+        backend.updateSettings(backend.settings().copy(intervalSec = 30))
+        call("POST", "/api/v1/interval/start", token = token, body = "{}")
+        assertEquals(30, backend.intervalSecUsed)
+    }
+
+    // ---- loop recording ----
+
+    @Test
+    fun loopRequiresSegmentLength() {
+        val token = pair()
+        val off = call("POST", "/api/v1/loop/start", token = token)
+        assertEquals(400, off.status)
+        assertTrue(off.text.contains("\"code\":\"loop_off\""))
+    }
+
+    @Test
+    fun loopStartStopAndQuotaSettings() {
+        val token = pair()
+        val put = call("PUT", "/api/v1/settings", token = token, body = """{"loopSec":60,"loopMaxMb":4096}""")
+        assertEquals(200, put.status)
+        assertTrue(put.text.contains("\"loopSec\":60"))
+        assertTrue(put.text.contains("\"loopMaxMb\":4096"))
+
+        val start = call("POST", "/api/v1/loop/start", token = token)
+        assertEquals(200, start.status)
+        assertTrue(start.text.contains("\"loopActive\":true"))
+        assertTrue(backend.looping)
+
+        val status = call("GET", "/api/v1/status", token = token)
+        assertTrue(status.text.contains("\"loopActive\":true"))
+        assertTrue(status.text.contains("\"loopSec\":60"))
+        // Loop owns the camera: interval cannot barge in.
+        assertEquals(409, call("POST", "/api/v1/interval/start", token = token, body = """{"sec":5}""").status)
+
+        val stop = call("POST", "/api/v1/loop/stop", token = token)
+        assertEquals(200, stop.status)
+        assertTrue(!backend.looping)
+    }
+
+    @Test
+    fun loopRefusesWhileAlreadyRecording() {
+        val token = pair()
+        call("PUT", "/api/v1/settings", token = token, body = """{"loopSec":60}""")
+        call("POST", "/api/v1/record/start", token = token)
+        assertEquals(409, call("POST", "/api/v1/loop/start", token = token).status)
+    }
+
+    @Test
+    fun loopStartStopsIntervalFirst() {
+        val token = pair()
+        call("PUT", "/api/v1/settings", token = token, body = """{"loopSec":60}""")
+        call("POST", "/api/v1/interval/start", token = token, body = """{"sec":2}""")
+        assertTrue(backend.intervalRunning)
+        assertEquals(200, call("POST", "/api/v1/loop/start", token = token).status)
+        assertTrue(!backend.intervalRunning)
+        assertTrue(backend.looping)
+    }
+
+    @Test
+    fun settingsSanitizeLoopBounds() {
+        val token = pair()
+        val reply = call("PUT", "/api/v1/settings", token = token, body = """{"loopSec":99999,"loopMaxMb":1}""")
+        assertEquals(200, reply.status)
+        assertTrue(reply.text.contains("\"loopSec\":3600"))
+        assertTrue(reply.text.contains("\"loopMaxMb\":256"))
+    }
+
+    @Test
+    fun newControlRoutesRequireToken() {
+        assertEquals(401, call("GET", "/api/v1/camera").status)
+        assertEquals(401, call("POST", "/api/v1/zoom").status)
+        assertEquals(401, call("POST", "/api/v1/loop/start").status)
+        assertEquals(401, call("POST", "/api/v1/interval/start").status)
     }
 
     @Test

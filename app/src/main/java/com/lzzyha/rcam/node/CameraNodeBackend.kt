@@ -116,7 +116,19 @@ class CameraNodeBackend(
             previewFrames = frameCounter.get(),
             lastError = controller?.lastError ?: NodeState.error.value,
             remoteCount = NodeState.remoteCount.value,
+            loopActive = loopJob != null,
+            loopSegments = loopFinished,
+            loopSec = settingsCache.loopSec,
+            previewLive = controller?.remotePreviewLive ?: true,
         )
+    }
+
+    /** Stops background capture jobs; called from service teardown. */
+    fun shutdownWorkers() {
+        stopLoop()
+        stopInterval()
+        workerExecutor.shutdownNow()
+        publishExecutor.shutdownNow()
     }
 
     override fun currentFrame(): Frame? = frame
@@ -124,6 +136,7 @@ class CameraNodeBackend(
     override fun capturePhoto(): MediaEntry {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
         if (controller.isRecording) throw IllegalStateException("cannot take a photo while recording")
+        if (loopJob != null) throw IllegalStateException("循环录像中不能拍照")
         // Tell the on-device preview to flash, whoever pressed the shutter.
         NodeState.photoTick.value = NodeState.photoTick.value + 1
         val file = media.newPhotoFile()
@@ -137,6 +150,7 @@ class CameraNodeBackend(
 
     override fun startRecording(): Boolean {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
+        if (loopJob != null) throw IllegalStateException("循环录像进行中，先停止循环录像")
         val file = media.newVideoFile()
         controller.startRecording(file)
         recordingFile = file
@@ -148,6 +162,7 @@ class CameraNodeBackend(
 
     override fun stopRecording(): MediaEntry? {
         val controller = camera ?: throw IllegalStateException("camera is not ready")
+        if (loopJob != null) throw IllegalStateException("循环录像中，请用循环录像停止")
         // Flip the UI immediately: the badge disappears and the button shows "saving"
         // while CameraX finalizes the file, instead of looking frozen.
         NodeState.recording.value = false
@@ -216,6 +231,179 @@ class CameraNodeBackend(
         settingsCache = settings.sanitized()
         prefs.saveSettings(settingsCache)
         camera?.applySettings(settingsCache)
+    }
+
+    // ---------------------------------------------------------------- remote camera controls
+
+    override fun zoomRange(): Pair<Float, Float> =
+        runCatching { camera?.zoomRange() }.getOrNull() ?: (1f to 1f)
+
+    override fun currentZoom(): Float =
+        runCatching { camera?.currentZoom() ?: 1f }.getOrDefault(1f)
+
+    override fun setZoom(ratio: Float): Boolean =
+        runCatching { camera?.setZoom(ratio) == true }.getOrDefault(false)
+
+    override fun focusAt(x: Float, y: Float, lock: Boolean): Boolean =
+        runCatching { camera?.focusAt(x, y, lock, 0, 0) == true }.getOrDefault(false)
+
+    override fun cancelFocus(): Boolean =
+        runCatching { camera?.cancelFocus() == true }.getOrDefault(false)
+
+    override fun focusLocked(): Boolean =
+        runCatching { camera?.focusLocked == true }.getOrDefault(false)
+
+    override fun evRange(): Pair<Float, Float> =
+        runCatching { camera?.evRange() }.getOrNull() ?: (0f to 0f)
+
+    override fun currentEv(): Float =
+        runCatching { camera?.currentEv() ?: 0f }.getOrDefault(0f)
+
+    override fun setEv(ev: Float): Boolean =
+        runCatching { camera?.setEv(ev) == true }.getOrDefault(false)
+
+    override fun gridOn(): Boolean = prefs.gridOn()
+    override fun setGridOn(on: Boolean) { prefs.setGridOn(on) }
+    override fun levelOn(): Boolean = prefs.levelOn()
+    override fun setLevelOn(on: Boolean) { prefs.setLevelOn(on) }
+
+    // ---------------------------------------------------------------- interval shooting (node-driven)
+
+    private val workerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rcam-worker").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var intervalJob: java.util.concurrent.Future<*>? = null
+
+    @Volatile
+    private var intervalShots = 0
+
+    override fun intervalActive(): Boolean = intervalJob != null
+    override fun intervalCount(): Int = intervalShots
+
+    override fun startInterval(sec: Int): Boolean {
+        val period = sec.coerceIn(2, 3600)
+        stopInterval()
+        intervalShots = 0
+        NodeState.intervalCount.value = 0
+        NodeState.intervalActive.value = true
+        intervalJob = workerExecutor.submit {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    Thread.sleep(period * 1000L)
+                    if (camera?.isRecording == true) continue
+                    val shot = runCatching { capturePhoto() }.getOrNull()
+                    if (shot != null) {
+                        intervalShots++
+                        NodeState.intervalCount.value = intervalShots
+                    }
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                NodeState.intervalActive.value = false
+            }
+        }
+        return true
+    }
+
+    override fun stopInterval() {
+        intervalJob?.cancel(true)
+        intervalJob = null
+        NodeState.intervalActive.value = false
+    }
+
+    // ---------------------------------------------------------------- loop recording (dashcam-style)
+
+    @Volatile
+    private var loopJob: java.util.concurrent.Future<*>? = null
+
+    @Volatile
+    private var loopFinished = 0
+
+    override fun loopActive(): Boolean = loopJob != null
+    override fun loopSegments(): Int = loopFinished
+
+    override fun startLoop(): Boolean {
+        if (loopJob != null) return true
+        val controller = camera ?: return false
+        if (controller.isRecording) return false
+        val segSec = settingsCache.loopSec.coerceAtLeast(10)
+        loopFinished = 0
+        NodeState.loopSegments.value = 0
+        NodeState.loopActive.value = true
+        loopJob = workerExecutor.submit {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    val file = media.newLoopFile()
+                    controller.startRecording(file)
+                    recordingFile = file
+                    recordingStartedAt = SystemClock.elapsedRealtime()
+                    NodeState.recording.value = true
+                    // Sleep in small slices so stopLoop() interrupts promptly.
+                    val deadline = SystemClock.elapsedRealtime() + segSec * 1000L
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        Thread.sleep(200)
+                    }
+                    NodeState.recording.value = false
+                    NodeState.recordingSaving.value = true
+                    val duration = controller.stopRecording()
+                    NodeState.recordingSaving.value = false
+                    recordingFile = null
+                    media.refresh()
+                    loopFinished++
+                    NodeState.loopSegments.value = loopFinished
+                    // Loop segments stay in app storage: publishing every 1-5 min clip into
+                    // MediaStore would flood the system gallery with soon-evicted files.
+                    enforceLoopQuota()
+                }
+            } catch (t: Throwable) {
+                if (t !is InterruptedException) {
+                    NodeState.error.value = "循环录像中断：${t.message}"
+                }
+            } finally {
+                // A stop may land mid-segment: finalize whatever is rolling. Clear the
+                // interrupt flag first — stopRecording awaits latches and would bail out
+                // immediately on an interrupted thread, leaking a half-written clip.
+                Thread.interrupted()
+                runCatching {
+                    if (controller.isRecording) {
+                        NodeState.recording.value = false
+                        NodeState.recordingSaving.value = true
+                        controller.stopRecording()
+                        media.refresh()
+                    }
+                }
+                NodeState.recordingSaving.value = false
+                NodeState.recording.value = false
+                NodeState.loopActive.value = false
+                recordingFile = null
+            }
+        }
+        return true
+    }
+
+    override fun stopLoop() {
+        loopJob?.cancel(true)
+        loopJob = null
+        NodeState.loopActive.value = false
+    }
+
+    /** Evict oldest LOOP_ segments once they exceed the budget; also honour free space. */
+    private fun enforceLoopQuota() {
+        val budget = settingsCache.loopMaxMb.toLong() * 1024 * 1024
+        val files = media.loopFilesOldestFirst().toMutableList()
+        var total = files.sumOf { it.length() }
+        // Keep at least the newest segment; never evict the file currently being written.
+        while (files.size > 1 && (total > budget || storageFreeBytes() < 512L * 1024 * 1024)) {
+            val oldest = files.removeAt(0)
+            val size = oldest.length()
+            if (media.delete(oldest.name)) {
+                total -= size
+                runCatching { GalleryPublisher.remove(context, oldest.name) }
+            } else break
+        }
     }
 
     override fun pairingQr(): String {

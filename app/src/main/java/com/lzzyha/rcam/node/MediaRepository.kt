@@ -32,6 +32,15 @@ class MediaRepository(rootDir: File) {
 
     fun newVideoFile(): File = File(root, "VID_${stamp()}.mp4")
 
+    /** Loop (dashcam) segments get their own prefix so quota cleanup never touches normal clips. */
+    fun newLoopFile(): File = File(root, "LOOP_${stamp()}.mp4")
+
+    /** Loop segments, oldest first — the eviction order for the storage budget. */
+    fun loopFilesOldestFirst(): List<File> =
+        root.listFiles { f -> f.isFile && f.name.startsWith("LOOP_") && f.name.endsWith(".mp4") }
+            ?.sortedBy { it.lastModified() }
+            ?: emptyList()
+
     fun totalCount(): Int = listFiles().size
 
     fun list(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> {

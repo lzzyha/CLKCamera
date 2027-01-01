@@ -45,6 +45,10 @@ data class NodeSettings(
     val whiteBalance: String = "AUTO",
     /** Interval shooting (time-lapse): seconds between shots, 0 = off. */
     val intervalSec: Int = 0,
+    /** Loop (dashcam-style) recording: seconds per segment, 0 = off. */
+    val loopSec: Int = 0,
+    /** Storage budget for loop segments in MB; oldest segments are overwritten past it. */
+    val loopMaxMb: Int = 2048,
 ) {
     fun sanitized(): NodeSettings = copy(
         photoQuality = photoQuality.coerceIn(50, 100),
@@ -60,6 +64,8 @@ data class NodeSettings(
             else -> "AUTO"
         },
         intervalSec = intervalSec.coerceIn(0, 3600),
+        loopSec = loopSec.coerceIn(0, 3600),
+        loopMaxMb = loopMaxMb.coerceIn(256, 32768),
     )
 
     fun toJson(): String = Json.obj(
@@ -72,6 +78,8 @@ data class NodeSettings(
         "stabilization" to stabilization,
         "whiteBalance" to whiteBalance,
         "intervalSec" to intervalSec,
+        "loopSec" to loopSec,
+        "loopMaxMb" to loopMaxMb,
     )
 }
 
@@ -84,6 +92,17 @@ data class StatusInfo(
     val lastError: String = "",
     /** 已授权的 BLE 遥控端（小程序）数量。 */
     val remoteCount: Int = 0,
+    /** True while dashcam-style loop recording is rolling segments. */
+    val loopActive: Boolean = false,
+    /** Finished loop segments in the current run (the rolling one not counted). */
+    val loopSegments: Int = 0,
+    /** Seconds per loop segment, 0 when loop is off. */
+    val loopSec: Int = 0,
+    /**
+     * False while the HAL cannot feed the remote JPEG stream (this device pauses it during
+     * recording). The web UI shows a notice instead of pretending the still frame is live.
+     */
+    val previewLive: Boolean = true,
 )
 
 data class DeviceInfo(
@@ -131,6 +150,43 @@ interface NodeBackend {
     fun deleteMedia(id: String): Boolean
     fun settings(): NodeSettings
     fun updateSettings(settings: NodeSettings)
+
+    // ---- remote camera controls (web / BLE parity with the on-device UI) ----
+    // Defaults keep fake backends in JVM tests source-compatible.
+
+    /** Zoom range including the ultra-wide step; (1,1) when unavailable. */
+    fun zoomRange(): Pair<Float, Float> = 1f to 1f
+    fun currentZoom(): Float = 1f
+    fun setZoom(ratio: Float): Boolean = false
+
+    /** Tap-to-focus at normalized preview coordinates (0..1); [lock] holds AE/AF. */
+    fun focusAt(x: Float, y: Float, lock: Boolean): Boolean = false
+    fun cancelFocus(): Boolean = false
+    fun focusLocked(): Boolean = false
+
+    /** EV compensation range in stops; (0,0) when unsupported. */
+    fun evRange(): Pair<Float, Float> = 0f to 0f
+    fun currentEv(): Float = 0f
+    fun setEv(ev: Float): Boolean = false
+
+    /** On-screen overlays, persisted on the node so every remote sees the same state. */
+    fun gridOn(): Boolean = false
+    fun setGridOn(on: Boolean) {}
+    fun levelOn(): Boolean = false
+    fun setLevelOn(on: Boolean) {}
+
+    /** Interval shooting (time-lapse) driven by the node, independent of any screen. */
+    fun startInterval(sec: Int): Boolean = false
+    fun stopInterval() {}
+    fun intervalActive(): Boolean = false
+    fun intervalCount(): Int = 0
+
+    /** Dashcam-style loop recording: fixed-length segments, oldest overwritten at quota. */
+    fun startLoop(): Boolean = false
+    fun stopLoop() {}
+    fun loopActive(): Boolean = false
+    fun loopSegments(): Int = 0
+
     fun pairingQr(): String
     fun hotspotState(): HotspotState
     fun startHotspot(): HotspotState

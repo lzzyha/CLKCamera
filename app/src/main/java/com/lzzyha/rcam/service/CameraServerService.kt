@@ -125,6 +125,21 @@ class CameraServerService : LifecycleService() {
     fun setEv(ev: Float): Boolean =
         runCatching { backend?.cameraState()?.setEv(ev) == true }.getOrDefault(false)
 
+    // ---- node-driven interval / loop (shared by web, BLE and the on-device UI) ----
+
+    fun startInterval(sec: Int): Boolean =
+        runCatching { backend?.startInterval(sec) == true }.getOrDefault(false)
+
+    fun stopInterval() { runCatching { backend?.stopInterval() } }
+
+    fun intervalActive(): Boolean = runCatching { backend?.intervalActive() == true }.getOrDefault(false)
+
+    fun startLoop(): Boolean = runCatching { backend?.startLoop() == true }.getOrDefault(false)
+
+    fun stopLoop() { runCatching { backend?.stopLoop() } }
+
+    fun loopActive(): Boolean = runCatching { backend?.loopActive() == true }.getOrDefault(false)
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
@@ -373,6 +388,7 @@ class CameraServerService : LifecycleService() {
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
         Thread({
+            runCatching { node?.shutdownWorkers() }
             runCatching { http?.stop() }
             runCatching { mdns?.stop() }
             runCatching { bleServer?.stop() }

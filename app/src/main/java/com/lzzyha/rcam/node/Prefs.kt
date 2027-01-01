@@ -26,6 +26,8 @@ class Prefs(context: Context) : KeyValueStore {
         stabilization = sp.getBoolean("settings.stabilization", true),
         whiteBalance = sp.getString("settings.whiteBalance", "AUTO") ?: "AUTO",
         intervalSec = sp.getInt("settings.intervalSec", 0),
+        loopSec = sp.getInt("settings.loopSec", 0),
+        loopMaxMb = sp.getInt("settings.loopMaxMb", 2048),
     ).sanitized()
 
     fun saveSettings(settings: NodeSettings) {
@@ -39,6 +41,8 @@ class Prefs(context: Context) : KeyValueStore {
             .putBoolean("settings.stabilization", settings.stabilization)
             .putString("settings.whiteBalance", settings.whiteBalance)
             .putInt("settings.intervalSec", settings.intervalSec)
+            .putInt("settings.loopSec", settings.loopSec)
+            .putInt("settings.loopMaxMb", settings.loopMaxMb)
             .apply()
     }
 

@@ -90,8 +90,7 @@ class MainActivity : ComponentActivity() {
     private var accel: android.hardware.Sensor? = null
     private var gravityVec = FloatArray(3)
     private var sensorListener: android.hardware.SensorEventListener? = null
-    private var intervalJob: kotlinx.coroutines.Job? = null
-    private var intervalCount = 0
+    private lateinit var loopBadge: TextView
 
     private lateinit var addressView: TextView
     private lateinit var remoteChip: TextView
@@ -170,7 +169,7 @@ class MainActivity : ComponentActivity() {
         if (prefs.levelOn()) startLevelSensor()
         // Resume time-lapse shooting if it was running before (survives activity restarts).
         val interval = prefs.loadSettings().intervalSec
-        if (interval > 0 && intervalJob == null) {
+        if (interval > 0 && !intervalRunning()) {
             captureMode = CaptureMode.TIMELAPSE
             startInterval(interval)
         }
@@ -300,6 +299,28 @@ class MainActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL or Gravity.TOP,
             ).apply { topMargin = dp(110) },
+        )
+        // Loop-recording badge: segment counter, tap to stop the whole loop.
+        loopBadge = text("", 12f, true, Gravity.CENTER).apply {
+            setTextColor(UiToken.REC)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(UiToken.GLASS_HI)
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                CameraServerService.current?.stopLoop()
+                toast("循环录像已停止")
+            }
+        }
+        layer.addView(
+            loopBadge,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.TOP,
+            ).apply { topMargin = dp(140) },
         )
         buildSettingsSheet()
         // With dp-sized text the 8-row sheet is ~376dp tall and fits the 422px cover
@@ -668,7 +689,7 @@ class MainActivity : ComponentActivity() {
             toast("录制中，先停止再切换模式")
             return
         }
-        if (captureMode == CaptureMode.TIMELAPSE && intervalJob != null) stopInterval()
+        if (captureMode == CaptureMode.TIMELAPSE && intervalRunning()) stopInterval()
         captureMode = mode
         refreshModeStrip()
         refreshShutterForMode()
@@ -687,7 +708,19 @@ class MainActivity : ComponentActivity() {
     /** One shutter, three faces: white photo ring / red video dot / amber time-lapse ring. */
     private fun refreshShutterForMode() {
         val recording = NodeState.recording.value
-        val tlRunning = captureMode == CaptureMode.TIMELAPSE && intervalJob != null
+        val tlRunning = captureMode == CaptureMode.TIMELAPSE && intervalRunning()
+        val looping = CameraServerService.current?.loopActive() == true
+        if (looping) {
+            shutterGlyph.kind = GlyphView.Kind.STOP
+            shutterGlyph.tint = Color.WHITE
+            shutter.background = ovalBg(UiToken.REC_SOLID, 0, 0x66FFFFFF)
+            shutterLabel.text = "停止循环"
+            // Loop is a video feature; the strip must not keep claiming "time-lapse"
+            // just because that was the last mode tapped before the web started a loop.
+            if (captureMode != CaptureMode.VIDEO) captureMode = CaptureMode.VIDEO
+            refreshModeStrip()
+            return
+        }
         when {
             recording -> {
                 shutterGlyph.kind = GlyphView.Kind.STOP
@@ -718,11 +751,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onShutterTap() {
+        val service = CameraServerService.current
         when {
+            // Loop recording owns the shutter while rolling: any tap stops the whole loop.
+            service?.loopActive() == true -> {
+                service.stopLoop()
+                toast("循环录像已停止")
+            }
             NodeState.recording.value -> toggleRecording()
-            captureMode == CaptureMode.VIDEO -> toggleRecording()
+            captureMode == CaptureMode.VIDEO -> {
+                val loopSec = prefs.loadSettings().loopSec
+                if (loopSec > 0) {
+                    if (service?.startLoop() == true) toast("循环录像 · 每段 ${loopSec}s · 再按停止")
+                    else toast("循环录像没启动起来")
+                } else toggleRecording()
+            }
             captureMode == CaptureMode.TIMELAPSE -> {
-                if (intervalJob != null) {
+                if (intervalRunning()) {
                     stopInterval()
                     refreshShutterForMode()
                 } else {
@@ -1019,7 +1064,17 @@ class MainActivity : ComponentActivity() {
         settingsSheet.addView(optionRow("延时间隔", listOf("2" to "2s", "5" to "5s", "10" to "10s", "30" to "30s"), s.intervalSec.coerceAtLeast(2).toString()) {
             val sec = it.toInt()
             service?.updateSettings(s.copy(intervalSec = sec))
-            if (intervalJob != null) startInterval(sec)   // re-arm with the new period
+            if (intervalRunning()) startInterval(sec)   // re-arm with the new period
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("循环分段", listOf("0" to "关", "60" to "1分", "180" to "3分", "300" to "5分"), s.loopSec.toString()) {
+            val sec = it.toInt()
+            service?.updateSettings(s.copy(loopSec = sec))
+            if (sec == 0 && service?.loopActive() == true) service.stopLoop()
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("循环容量", listOf("1024" to "1GB", "2048" to "2GB", "4096" to "4GB", "8192" to "8GB"), s.loopMaxMb.toString()) {
+            service?.updateSettings(s.copy(loopMaxMb = it.toInt()))
         })
         settingsSheet.addView(space(UiToken.S3))
         settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
@@ -1063,33 +1118,19 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------------------------------------------------------------- interval shooting
+    // The shooting loop lives in the node (CameraNodeBackend), so web/BLE remotes and
+    // this screen drive the exact same job; the UI only starts/stops and renders state.
 
     private fun startInterval(sec: Int) {
-        stopInterval()
-        intervalCount = 0
-        intervalBadge.visibility = View.VISIBLE
-        intervalBadge.text = "延时 ${sec}s · 0 张 · 点按停止"
-        intervalJob = lifecycleScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(sec * 1000L)
-                if (!NodeState.running.value || NodeState.recording.value) continue
-                val entry = withContext(Dispatchers.IO) {
-                    runCatching { CameraServerService.current?.takePhoto() }.getOrNull()
-                }
-                if (entry != null) {
-                    intervalCount++
-                    intervalBadge.text = "延时 ${sec}s · $intervalCount 张 · 点按停止"
-                    refreshThumb()
-                }
-            }
-        }
+        val ok = CameraServerService.current?.startInterval(sec) == true
+        if (!ok) toast("服务还没起来")
     }
 
     private fun stopInterval() {
-        intervalJob?.cancel()
-        intervalJob = null
-        if (::intervalBadge.isInitialized) intervalBadge.visibility = View.GONE
+        CameraServerService.current?.stopInterval()
     }
+
+    private fun intervalRunning(): Boolean = CameraServerService.current?.intervalActive() == true
 
     private fun buildInfoLayer(): View {
         val scroll = ScrollView(this)
@@ -1225,6 +1266,63 @@ class MainActivity : ComponentActivity() {
                 }
                 launch { NodeState.recording.collect { render(); renderRecording() } }
                 launch { NodeState.recordingSaving.collect { render(); renderRecording() } }
+                launch {
+                    NodeState.intervalActive.collect { active ->
+                        if (::intervalBadge.isInitialized) {
+                            intervalBadge.visibility = if (active) View.VISIBLE else View.GONE
+                        }
+                        if (active) captureMode = CaptureMode.TIMELAPSE
+                        refreshModeStrip(); refreshShutterForMode()
+                        if (active) refreshThumb()
+                    }
+                }
+                launch {
+                    NodeState.intervalCount.collect { n ->
+                        if (::intervalBadge.isInitialized && NodeState.intervalActive.value) {
+                            val sec = prefs.loadSettings().intervalSec.coerceAtLeast(2)
+                            intervalBadge.text = "延时 ${sec}s · $n 张 · 点按停止"
+                            refreshThumb()
+                        }
+                    }
+                }
+                launch {
+                    NodeState.loopActive.collect { active ->
+                        if (::loopBadge.isInitialized) {
+                            loopBadge.visibility = if (active) View.VISIBLE else View.GONE
+                            if (active) {
+                                val sec = prefs.loadSettings().loopSec
+                                loopBadge.text = "循环 ${sec}s · 已存 0 段 · 点按停止"
+                            }
+                        }
+                        refreshShutterForMode()
+                        renderRecording()
+                        if (!active) refreshThumb()
+                    }
+                }
+                launch {
+                    NodeState.loopSegments.collect { n ->
+                        if (::loopBadge.isInitialized && NodeState.loopActive.value) {
+                            val sec = prefs.loadSettings().loopSec
+                            loopBadge.text = "循环 ${sec}s · 已存 $n 段 · 点按停止"
+                        }
+                    }
+                }
+                // Web/BLE can flip overlays and settings without any local tap; poll the
+                // persisted state cheaply so the cover screen never lies about them.
+                launch {
+                    while (true) {
+                        kotlinx.coroutines.delay(1500)
+                        if (!NodeState.running.value) continue
+                        if (::gridView.isInitialized) {
+                            gridView.visibility = if (prefs.gridOn()) View.VISIBLE else View.GONE
+                        }
+                        if (::levelView.isInitialized) {
+                            val want = prefs.levelOn()
+                            levelView.visibility = if (want) View.VISIBLE else View.GONE
+                            if (want) startLevelSensor() else stopLevelSensor()
+                        }
+                    }
+                }
             }
         }
         lifecycleScope.launch {
@@ -1307,7 +1405,10 @@ class MainActivity : ComponentActivity() {
         val recording = NodeState.recording.value
         val saving = NodeState.recordingSaving.value
 
-        recBadge.visibility = if (recording) View.VISIBLE else View.GONE
+        // While looping, the segment counter is the honest readout: the REC clock would
+        // reset every segment and read 00:00 most of the time.
+        val looping = CameraServerService.current?.loopActive() == true
+        recBadge.visibility = if (recording && !looping) View.VISIBLE else View.GONE
         // One unified shutter: its face follows recording state (also covers web/BLE-
         // started recordings, which flip NodeState.recording without a local tap).
         refreshShutterForMode()

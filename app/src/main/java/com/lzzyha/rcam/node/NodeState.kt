@@ -34,4 +34,12 @@ object NodeState {
 
     /** One-shot capability notice (e.g. "this lens tops out at 1080p"); UI toasts then clears. */
     val notice = MutableStateFlow("")
+
+    /** Node-driven interval shooting (time-lapse): active flag + shots taken this run. */
+    val intervalActive = MutableStateFlow(false)
+    val intervalCount = MutableStateFlow(0)
+
+    /** Node-driven loop recording: active flag + finished segments this run. */
+    val loopActive = MutableStateFlow(false)
+    val loopSegments = MutableStateFlow(0)
 }
