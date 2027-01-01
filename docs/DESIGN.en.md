@@ -1,13 +1,16 @@
 # Remote Action Camera — Design
 
-> Background and goals: [REQUIREMENTS.en.md](REQUIREMENTS.en.md). Byte-level protocol: [PROTOCOL.md](PROTOCOL.md). This document explains *why it is built this way*.
+> Requirements background and the **hard UI requirements**: [REQUIREMENTS.en.md](REQUIREMENTS.en.md) §5. Byte-level protocol: [PROTOCOL.md](PROTOCOL.md).
+> Device specifics / redeployment / disproven approaches: [交接.md](交接.md) (Chinese). This document explains *why it is built this way*.
+>
+> Baseline: `main @ f0447c2`, verified line by line against the code and the real unit on 2027-01-01.
 
 ## 1. Shape of the system
 
 ```
                     ┌──────────────────────────────┐
-   web /ui  ───────▶│                              │
-   iOS app (HTTP)──▶│   X: Android camera          │
+   web / (or /ui)──▶│                              │
+   iOS app (HTTP)──▶│   X: converted vivo X Flip   │
    Mini Program ───▶│   HTTP 8765 + BLE GATT       │──▶ CameraX ──▶ photo / video
       (BLE)         │   foreground service         │──▶ MediaStore (album "CLK相机")
                     └──────────────────────────────┘
@@ -21,115 +24,217 @@ Inside the app, layers are split by "can this run on a laptop":
 core/     pure JVM: HTTP server, router, auth, JSON, Range, API, built-in web page  ← unit-tested
 ble/      BLE GATT peripheral + line-based text protocol (Mini Program channel)
 node/     CameraX control, media repository, hotspot, mDNS, shared state
-service/  foreground service wiring the above together
-ui/       on-device screens (preview + settings)
+service/  foreground service wiring the above together, owns the lifecycle
+ui/       cover-screen UI (viewfinder + tuning sheet + info card)
 ```
 
-`core` never touches Android APIs, so the whole HTTP surface can be exercised on a plain JVM over real sockets. The payoff is direct: protocol changes do not need a device regression pass.
+`core` never touches Android APIs, so the whole HTTP surface can be exercised on a plain JVM over real sockets. Everything above `node` is the part that "needs a camera, Bluetooth and a hotspot". The payoff is direct: protocol changes do not need a device regression pass.
 
 ## 2. Camera side (X)
 
 ### 2.1 Service and lifecycle
 
 - `CameraServerService` is a foreground service owning exactly one `CameraNodeBackend` (camera + album + HTTP + hotspot + BLE).
-- The app starts the service by itself from `onStart`/`onResume`; there is no start button any more.
-- `BootReceiver` handles `BOOT_COMPLETED`, `USER_UNLOCKED` and `MY_PACKAGE_REPLACED`, retrying at 0s, 2.5s and 6s via `goAsync` — right after boot the camera and notification channel are often not ready.
-- Shutting the service down used to ANR, because `onDestroy` closed HTTP, camera, hotspot and BLE synchronously. Now it nulls the references, calls `stopForeground` and `super.onDestroy()` first, then tears everything down on an `rcam-teardown` thread.
+- The app starts the service by itself: `MainActivity.onStart/onResume` checks the state and launches it; there is no start button any more.
+- `BootReceiver` handles `BOOT_COMPLETED` / `LOCKED_BOOT_COMPLETED` / `USER_UNLOCKED` / `MY_PACKAGE_REPLACED`, retrying at 0s, 2.5s and 6s via `goAsync` — right after boot the camera and notification channel are often not ready. During `LOCKED_BOOT_COMPLETED` the user has not unlocked yet, so camera and storage are unavailable; it skips and waits for the unlock broadcast.
+- **After the service starts, `launchCoverUi()`** uses `ActivityOptions.launchDisplayId` to put MainActivity directly on the smallest physical display (the cover panel), so a reboot or package update no longer leaves the cover black waiting for a manual tap. `SYSTEM_ALERT_WINDOW` doubles as the background-activity-start exemption.
+- Shutting the service down used to ANR, because `onDestroy` closed HTTP, camera, hotspot and BLE synchronously — any one of them blocking dragged the main thread down. Now it nulls the references, calls `stopForeground` and `super.onDestroy()` first, then tears everything down on an `rcam-teardown` thread.
 - The foreground service declares only `camera`, not `microphone`. Recording audio is off by default and requested on demand, so boot auto-start is never rejected for a missing microphone permission.
 
-### 2.2 Camera and capture
+### 2.2 ★ Thread model and the deadlock rule (the trap that bites hardest)
 
-- Preview: `ImageAnalysis` frames → JPEG → `multipart/x-mixed-replace` at `/api/v1/preview.mjpg`, 10 fps, 960 wide by default.
+This is the project's **single most important engineering constraint**. Violate it and the UI "freezes".
+
+The full executor set (all single-thread daemons):
+
+| Thread name | Responsibility |
+| --- | --- |
+| `rcam-camera` | every CameraX session operation (bind, capture, record start/stop, apply settings) |
+| `rcam-video` | `VideoCapture.Recorder` callbacks |
+| `rcam-analysis` | `ImageAnalysis` frames (JPEG encode + black-frame detection) |
+| `rcam-worker` | node-layer jobs: time-lapse, loop recording |
+| `rcam-gallery` | `GalleryPublisher` MediaStore inserts |
+| `rcam-http-accept` / `rcam-http-client` | HTTP accept loop / per-connection handling |
+| `rcam-hotspot-ip` | hotspot IP polling |
+| `rcam-teardown` | async teardown on service destroy |
+| `rcam-ui` | UI trace file writes |
+
+Two cross-thread wait primitives:
+
+- `onCamera { }`: submits the block to `rcam-camera` and **blocks the caller until the result** (45s timeout).
+- `onMain { }`: posts the block to the main thread and **blocks the caller until the result** (30s timeout). CameraX's `bindToLifecycle` must run on the main thread.
+
+That creates a fixed chain: `applySettings → onCamera → bindIdleInternal → onMain`.
+
+> **★ The rule: any call that reaches `onCamera` must NEVER be issued from the main thread.**
+> The main thread waits on `rcam-camera`, and `rcam-camera` waits on the main thread → mutual wait →
+> after 5 seconds the ROM raises an input-dispatch ANR. To the user the UI looks "frozen".
+
+Hit once in practice (fixed in `f0447c2`): a tuning-sheet chip's `onClick` called `service.updateSettings()` directly.
+The ANR trace is the smoking gun:
+
+```
+main         TimedWaiting  FutureTask.get       CameraController.kt:1068  (onCamera)
+rcam-camera  TimedWaiting  CountDownLatch.await CameraController.kt:1092  (onMain)
+```
+
+**The uniform fix**: every UI callback goes through
+
+```kotlin
+lifecycleScope.launch {
+    withContext(Dispatchers.IO) { /* blocking service call */ }
+    /* back on the main thread to update views */
+}
+```
+
+Shutter, record, thumbnails, album opening and tuning chips all follow this pattern.
+The controller additionally offers `rebindAsync()` (fire-and-forget, submitted to `rcam-camera` to wait on itself) for UI-side rebinds that do not need the result.
+
+**One more rule**: the analyzer and the camera thread **must stay separate**. If an analysis callback waits on the camera thread again, that is a self-deadlock.
+
+### 2.3 Camera and capture
+
+- Preview: `ImageAnalysis` frames → JPEG → `multipart/x-mixed-replace` at `/api/v1/preview.mjpg`, 10 fps / 960 wide by default (tunable 1–30 fps / 480–1920 wide).
 - Photo: `ImageCapture` in `MINIMIZE_LATENCY` mode, written to app-private external storage (no storage permission). On success `GalleryPublisher` inserts a MediaStore row immediately, so the shot appears in the system gallery without waiting for a media scan.
+- **Photo size ceiling 4032×3024** (`ULTRAWIDE_MAX_*`). The logical camera also offers 4096×3072, but that is main-sensor exclusive; a 4096-wide JPEG stream cannot be fed by the ultra-wide at zoom<1x, so the still stream is capped at what the ultra-wide can deliver.
+- **Photos carry no GPS Exif**: location writing is not implemented. `ACCESS_FINE_LOCATION` is declared with `maxSdkVersion=32`, only for Wi-Fi/hotspot capabilities on Android 12 and below; Android 13+ uses `NEARBY_WIFI_DEVICES` (`neverForLocation`).
 - Video: `VideoCapture` + `Recorder`; the recorder runs on its own `rcam-video` thread while preview stays bound. Stopping no longer rebuilds the pipeline: time from stop to ready dropped from 6.3–8.1s to 225–400ms.
-- Mutual exclusion: photo during recording returns 409; a second shutter press while capturing is ignored.
-- **Photo timeout fallback**: this HAL has a quirk — the first shot after a force-stop can hang until the 20s timeout. On the first failure (timeout / callback error / empty file) `capturePhoto()` force-rebuilds the session (`bindIdleInternal(force=true)`) and retries **exactly once**; only a second failure surfaces an error, so the user never stares at a dead shutter.
-- Orientation: `OrientationMath` converts the physical device orientation into `targetRotation`, re-read right before the shot, so landscape shots are not saved sideways.
-- Cover-panel orientation: the folded vivo X Flip cover screen (display 1) is a 682×422 landscape panel. SuperXflip's rotate-watch flips `wm user-rotation -d 1` between lock 3 (portrait) and lock 0 (landscape) from the foreground app's requestedOrientation; CLKCamera declares `screenOrientation="landscape"`, so the cover panel switches to lock 0 (682×422, display rotation 0) while it is in front. CameraX's `PreviewView` then computes its transform from rotation 0, so the portrait-era fix in `applyCoverPreviewRotation()` (swapped layout + -90°, only active when the secondary display reports rotation 270) resets itself to MATCH_PARENT / 0°. The lock-0 natural landscape is 180° away from how the folded phone is held, so `buildLayout()` rotates the whole root by 180° (`root.rotation = 180f`), turning text, buttons and preview together. The cover panel runs at density 160 (1dp=1px), pinned by the KernelSU `density160` module. The accelerometer-driven `targetRotation` for photo/video capture is unchanged.
-Zoom floor: clamped to 1x (`MIN_USABLE_ZOOM = 1.0f`), chips are 1x/3x/5x. **The ultra-wide itself is fine** — the stock vivo camera (`com.android.camera`, hosted on the cover panel by SuperXflip's `FullCameraHost`) shows a real, visibly wider 0.6x picture; third-party clients get all-black frames from the same sensor. Exhaustive raw-Camera2 checks on logical camera "1": avgY ~107 at 1x and a constant 0 at 0.6x — mid-session switch, 0.6 written into session parameters, the vendor tag `vivo.control.zoom_ratio` alone, vendor tag plus `CONTROL_ZOOM_RATIO`, adding a 4096x3072 JPEG stream with `USE_SCENE_MODE` / `vivo.control.streamsUsage`, and even cloning all 119 applicable keys of the stock camera's request. Same logical id, same stream sizes, same request content — only the client identity differs, so the vivo camera stack appears to gate the ultra-wide per client. `persist.camera.privapp.list` already contains `com.lzzyha.rcam` and restarting the provider does not help. `setVendorZoom()` (Camera2CameraControl writing `vivo.control.zoom_ratio`) is kept in the code for the day that restriction is lifted; the `skipIfDark` hop and its zoom guard stay.
+- Mutual exclusion: photo during recording returns 409; starting time-lapse while a loop runs returns 409; starting a second recording returns 409; starting a loop with `loopSec<=0` returns 400 `loop_off`.
+- **Photo timeout fallback**: this HAL has a quirk — the first shot after a force-stop can hang until the 20s timeout (`latch.await(20s)`). On the first `IllegalStateException`, `capturePhoto()` deletes the target file, force-rebuilds the session (`bindIdleInternal(force=true)`) and retries **exactly once**; only a second failure surfaces an error.
+- Orientation: `OrientationMath` converts the physical device orientation into `targetRotation`, re-read right before the shot, so landscape shots are not saved sideways. The UI's 180° rotation does not affect it.
 
-### 2.3 Album
+### 2.4 ★ Zoom and the 0.6x ultra-wide (settled; the journey is in 交接 §8/§9)
 
-- `MediaRepository` keeps metadata newest-first and caches thumbnails separately.
+- **The only chips are 0.6x / 1x.** `refreshZoomChips()` adds the sub-1x chip only when the HAL reports `minZoomRatio < 0.95`, then always adds 1x. **2x was dropped per user request** — digital zoom past 1x only crops pixels. The old documents' `MIN_USABLE_ZOOM=1.0f` + 1x/3x/5x no longer exist.
+- **The root cause of black 0.6x frames is package-name gating, not request construction.** Same device, same minute, same code, same zoom=0.6:
+
+  | applicationId | single-frame avgY | U/V | verdict |
+  | --- | --- | --- | --- |
+  | `com.lzzyha.rcam` | **0.0** | constant 128 | HAL actively paints black |
+  | `com.vivo.camera2pd` | ≈97–133 | real colour variation | normal picture |
+
+  Both runs have **identical** `activePhysicalId`, `cropRegion` and other metadata — so every earlier inference along the lines of "metadata looks fine, must be a stream-configuration problem" was a red herring. The black frame is painted by the HAL *after* the image is produced.
+- **The shipping identity is therefore `com.vivo.camera2pd`** (the `spoofpd` flavor: HAL appType=17 whitelist entry, not preinstalled on this unit). Both `defaultConfig.applicationId` and `isDefault` point at it; the `plain`/`spoofeng` variants are disabled by default (`androidComponents.beforeVariants`) so the aggregate tasks `assembleDebug`/`installDebug` never install the black-frame plain package alongside. A/B comparison requires an explicit `-PclkAbFlavors=true`.
+- **Do not retry any of these**: `persist.camera.privapp.list`, priv-app deployment, the `SYSTEM_CAMERA` permission, cloning all 119 request keys of the stock camera, the vendor tag `vivo.control.zoom_ratio` alone or combined, writing 0.6 into session parameters, adding a 4096×3072 JPEG stream + `USE_SCENE_MODE` — all measured ineffective (23 items in 交接 §9). `setVendorZoom()` and the SAT probes stay in the code for diagnostics only; all 404 in release.
+- **4K policy (user-approved)**: `applyUhdLensPolicy()` pins the lens to the UHD-capable one (cam0) when `videoQuality=UHD`, clamps zoom to ≥1x, hides the 0.6x pill and shows the notice "4K recording uses the main camera (from 1x); 0.6x unavailable". Switching back to FHD/HD restores the remembered lens and 0.6x automatically. **`goodLens` is never written while `uhdPinned`**, so the everyday lens memory is not polluted.
+- **60fps is unobtainable**: both logical cameras' standard `aeAvailableTargetFpsRanges` top out at 30; 60fps goes through vivo's private EIS channel. A fixed `[60,60]` request breaks stream negotiation and silently downgrades FHD to HD, so the code uses the **flexible range `[30, videoFps]`**. The option stays, with an honest downgrade + notice.
+- **Remote preview necessarily freezes while recording**: with Preview+Analysis+Video in any combination the analyzed frame count stays 0, and three streams abort the recording. Rolled back to the stable Preview+Video; `StatusInfo.previewLive=false` makes the web page show "recording · preview paused" and drops polling to 2.5s. **Honest labelling beats faking a live feed.**
+
+### 2.5 Lens self-selection (folded, converted unit)
+
+When a foldable has its inner screen removed and the cover panel is the only display, the logical main camera may no longer see anything. On this unit `camera 0` opens and even streams frames, but every frame is black and the system log shows `ERROR_CAMERA_DEVICE`; vivo also pops "unfold the phone to use the camera" (shown by `com.vivo.daemonService/.cameraaction.server.CameraActionService`, now disabled on the system side). `camera 1` is the one that actually delivers a picture.
+
+Three fallback layers, hard-coding no model:
+
+1. **Default lens**: with no `goodLens` memory, `savedLensIndex()` picks the **last back-facing camera** (logical id 1 on this unit). The old default of index 0 would open the permanently-black one first whenever prefs were empty after an identity switch.
+2. **Black-frame hop**: analysis frames sample one Y byte every 257 for mean luma; a lens still below `DARK_LEVEL=6` after 1.2s of binding counts as black and hops to the next one, at most "lens count" hops per round.
+   **Three no-hop exceptions**: `uhdPinned` (deliberately chosen for 4K), `currentZoom() < 0.95` (black at 0.6x is a zoom problem, not a dead lens), and the 2s settle window after a zoom change (brief black while the ultra-wide hands back to the main sensor).
+3. **Memory**: as soon as a lens delivers a real picture its index is stored in the `rcam` preference `goodLens` and reused on the next start, skipping the 1.2s black window.
+
+> **Two SharedPreferences files — do not mix them up**: `rcam_a.xml` holds settings/auth/UI toggles (`Prefs.kt`); `rcam.xml` holds only `goodLens` (opened by `CameraController` itself).
+
+### 2.6 Node-layer jobs: time-lapse and loop recording
+
+Both run on `rcam-worker`; **UI / web / BLE share the same job**, and the screens only start/stop it and render its state.
+
+- **Time-lapse**: `startInterval(sec)` clamps the period to 2–3600s; each round sleeps and skips the shot if a recording is in progress. The badge shows the shot count, tapping stops it, and leaving timelapse mode stops it automatically.
+  **No auto-shooting on boot**: `intervalSec` is just a settings value (always >0); it only resumes if the user left it running (`ui.intervalOn` flag), so an unattended unit never starts shooting by itself.
+- **Loop recording**: fixed-length segments (`loopSec`, 0=off) + a capacity budget (`loopMaxMb`, default 2048).
+  - Segments `sleep(200ms)` at a time instead of one long sleep, so `cancel(true)` can interrupt promptly.
+  - `enforceLoopQuota()` evicts `LOOP_*.mp4` oldest-first and **always keeps the newest segment**.
+  - Loop segments are **not published to MediaStore** — a file created and evicted every 1–5 minutes would flood the system album.
+  - **★ The interrupt-flag trap**: after `cancel(true)` sets the interrupt flag, `latch.await` inside `stopRecording` returns immediately and produces a half-finished MP4. The `finally` block must **clear the flag with `Thread.interrupted()` first**, then finalize the rolling segment.
+- Time-lapse and loop are mutually exclusive and share one badge slot.
+
+### 2.7 Album
+
+- `MediaRepository` keeps metadata newest-first and caches thumbnails separately. File-name prefixes separate purposes: `IMG_` (photo), `VID_` (regular recording), `LOOP_` (loop segment — quota cleanup only touches this prefix).
 - Deletion removes both copies: the private file first, then the MediaStore row via `GalleryPublisher.remove` (matched by file name). Deleting only the former leaves broken tiles in the system gallery.
 - Bulk download is `GET /api/v1/media.zip?ids=`, streamed as it is built rather than assembled in memory.
-- The web UI (and every HTTP client) sees the **whole device gallery**, not just what this app shot: `GalleryRepository` queries MediaStore's `external/file` for `media_type in (image, video)`, newest first. Photos taken before this app existed, screenshots, downloads and other family photos all show up together.
-- Entries are distinguished by id prefix: `ms_<MediaStore id>` is a system gallery item, anything else is a private app album item. Thumbnails come from `loadThumbnail` and are cached in app-private storage; originals are streamed through `ContentResolver.openInputStream` with Range skip, so videos play while downloading.
-- Deletion is limited to rows the app owns (`OWNER_PACKAGE_NAME`). Other media returns 409 `read_only` with a hint to delete on the phone — a remote page should not be able to wipe someone else's photos.
+- The web UI (and every HTTP client) sees the **whole device gallery**: `GalleryRepository` queries MediaStore's `external/file` for `media_type in (image, video)`, newest first by modification time. Pre-existing photos, screenshots and downloaded images all show up together.
+- Entries are distinguished by id prefix: `ms_<MediaStore id>` is a system gallery item, anything else is a private app album item. Thumbnails come from `loadThumbnail(400×400)` and are cached; originals are streamed through `ContentResolver.openInputStream` with Range skip, so videos play while downloading.
+- Deletion is limited to rows the app owns (`OWNER_PACKAGE_NAME`). Media inserted by other apps returns 409 `read_only`.
 - Permission: Android 13+ needs `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`, requested once when the app comes to the foreground. Without it `/status` reports `galleryAvailable:false`, the web page shows a hint bar, and the album falls back to private items only.
-- Implementation trap: Android 11+ MediaProvider rejects `LIMIT/OFFSET` inside `sortOrder`. Appending it made the whole query throw, the exception was swallowed by `runCatching`, and the list came back empty. The query now sorts normally, skips `offset` while walking the cursor, and takes the total from `cursor.count`.
+- **Implementation trap**: Android 11+ MediaProvider rejects `LIMIT/OFFSET` inside `sortOrder`. Appending it made the whole query throw, the exception was swallowed by `runCatching`, and the list came back empty. The query now sorts normally, skips `offset` while walking the cursor, and takes the total from `cursor.count`. Paging defaults to `limit=60` (clamped 1–200).
 
-### 2.4 Auth
+### 2.8 Auth
 
 - A 6-digit PIN is generated at start-up and embedded in the QR code as `rcam://pair?...&c=<pin>`.
-- `POST /api/v1/pair` exchanges the PIN for a long-lived token. Remotes send `Authorization: Bearer ...`; the web page can log in with `?t=` or `?c=`.
+- `POST /api/v1/pair` exchanges the PIN for a long-lived token. Remotes store it and send `Authorization: Bearer ...`; `?t=` / `?c=` also work.
 - Wrong PINs are rate-limited (three strikes then cooldown); tokens can be rotated (`/api/v1/auth/rotate`); the web page calls `history.replaceState` after login so credentials do not linger in the address bar.
 - Plain HTTP, no TLS. A deliberate trade-off for a LAN appliance: no certificates or trust chain, at the cost of trusting the network.
 
-### 2.5 State and "who is in control"
+### 2.9 State and "who is in control"
 
-The preview screen carries three status lamps top-left (service / remote / web) with an IP:port line beneath; BLE detail lives on the settings page.
+Three status lamps top-left on the cover screen (service / remote / web) + an `IP:port` line beneath; BLE detail lives in the info card.
 
-- **Remote (BLE)**: after every connect, disconnect and command, `BleControlServer` counts sessions that completed `AUTH OK` and writes `NodeState.remoteCount`. A connection that never authenticates does not count — it cannot control anything anyway.
-- **Web page**: `WebPresence` stamps the time on every `/ui` or `/api/v1/status` request; a stamp within 12 seconds means "present". The page already polls every 2 seconds, so closing the tab or losing the network turns it grey within 12 seconds.
-- Lamp style: self-drawn `GlyphView` power / bluetooth / globe icons at 40px. Service running = green `#34D07A`, remote connected = blue `#5AB0FF`, web present = amber (ACCENT); inactive = grey-violet `#7E7391`. The IP:port line below is 22px white at 80%.
-- `/api/v1/status` returns `remoteCount`, which is how the web header shows "remote connected".
+- **Remote (BLE)**: after every connect, disconnect and command, `BleControlServer` counts sessions that completed `AUTH OK` and writes `NodeState.remoteCount`. A connection that never sends `AUTH` does not count.
+- **Web page**: `WebPresence` stamps the time on every `/`, `/ui` or `/api/v1/status` request; a stamp within **12 seconds** means "present". The page polls every 2 seconds anyway, so closing the tab turns the lamp grey within 12 seconds.
+- Lamp colours: service running green `#34D07A`, remote connected blue `#5AB0FF`, web present amber (ACCENT `#FFC857`); inactive is uniformly grey-violet `#7E7391`.
+- **IP selection**: prefer the IPv4 from `activeNetwork`'s `LinkProperties` rather than enumerating interfaces. After switching from hotspot back to station, vivo leaves a stale hotspot IP on `wlan2` and enumeration picks the wrong one (it once displayed `192.168.78.98`). The address is republished when the default network changes.
+- `/api/v1/status` returns `remoteCount`, which is how the web header shows the remote's connection state.
+- **`state` determination**: `NodeState.recording.value && controller.isRecording`, and `recordingStartedAt` must be >0 — so a stale timestamp cannot compute an hours-long fake `recordingMs`.
 
-### 2.6 Shutter feedback, including remote shots
+### 2.10 Shutter feedback, including remote shots
 
 When a remote pressed the shutter, nothing moved on the camera screen, so anyone standing next to it could not tell whether the shot happened. A very small broadcast fixes it:
 
 - `CameraNodeBackend.capturePhoto()` increments `NodeState.photoTick` on entry; the on-device button, HTTP and BLE all pass through it.
-- The preview screen polls the counter every 120ms (simpler than a Flow collection, with no lifecycle edge cases) and on change plays: a white overlay at 0.55 alpha fading out over 400ms, the shutter key springing from 0.88× back to 1×, and the caption reading "已拍照" for 1.2 seconds.
+- The preview screen polls the counter every **120ms** and on change plays: a white overlay at alpha 0.55 fading out over 400ms; the shutter key springing from 0.88× over 240ms with `OvershootInterpolator(2.5)`; the caption reading "已拍照" for 1.2 seconds, then restoring per the current mode.
 - The white layer covers the viewfinder only, never the top status or bottom controls, so the whole screen does not blink.
 
-### 2.7 On-device UI (iPhone-style, 2x scale)
+### 2.11 Cover-screen UI implementation (maps to requirements §5)
 
-- Full-bleed preview with self-drawn `GlyphView` icons (shutter, record, stop, flip, torch, remote, gear): no bitmap assets, crisp at any density.
-- Landscape layout (682×422 cover panel, density 160 so 1dp≈1px):
-  - **Top bar**: three status lamps on the left (power = service, bluetooth = remote, globe = web console), colored when live (green / blue / amber) and gray otherwise; **the lamps wear the same 72px glass circles with 33px glyphs as the right-hand keys, and the whole row is top-aligned** (user: "make the three icons the same size as the two buttons"). A single `IP:port` line beneath them (shows "starting… / service off" when not running, "recording / saving…" while capturing). **The whole lamp area is tappable and opens the info/QR page** (the old gear key was dropped — opening that page was its only job). Torch / tune as two 72px round keys pushed to the right edge (75% of the old 96px; 60% felt too small on-device).
-  - **Bottom band** (one centered group): the 延时/视频/照片 (timelapse/video/photo) mode strip at **75% of its previous size** (60×30dp cells, 10sp labels) + a 12dp gap + the unified shutter (36dp button, same height as the strip, 30dp glyph; photo = white ring, video = red with white square, timelapse = red with dot), **caption above the button** ("停止"/stop while recording); the whole group is horizontally centered at the bottom edge. The strip keeps its glass capsule background and amber selection slider, swipeable left/right (160ms decelerate animation). The album thumbnail stack floats **mid-left, vertically centered**.
-  - **Right corridor**: 0.6x / 1x zoom pills stacked vertically (**2x dropped per user request** — digital zoom past 1x only crops pixels). The label box is a 28dp square so "0.6x" stays on one line and the pill background stays circular.
-  - **Battery readout**: cell icon + percent pinned bottom-left, **white** (user disliked green; red only ≤10% as a warning, gray when unavailable), 3s refresh, centerline aligned to the mode strip via measured anchors, row hugging the left edge clear of the strip group. Read straight from the system BatteryManager so it shows even before the service starts. The cell holds **four discrete segments** (the continuous bar was hard to read at this size; changed per user request); lit segments = ceil(level × 4). **While charging, the empty segments light up one by one in a looping wave** (450ms per segment, resets after a full sweep — the classic "filling up" animation; no bolt symbol anymore). Unplugging stops the wave and shows only the actual charge. Charging detection uses `EXTRA_PLUGGED != 0` from the sticky `ACTION_BATTERY_CHANGED` broadcast — on this vivo ROM `BatteryManager.isCharging` always returns false and `EXTRA_STATUS` stays stuck at CHARGING after unplugging, so neither is trustworthy; only `EXTRA_PLUGGED` tracks the real power-source flags.
-  - **Status badges**: the REC timer has a fixed 36dp height (same as the circles, same top line) and is **horizontally centered in the actual gap between the lamps' right edge and the torch key's left edge** (both anchors measured after layout, then translationX; recomputed when the torch key hides) — not panel-center, which overlapped the lamps. Interval counter / loop segments keep their own left-aligned row below the top bar, single line ellipsized, tap to stop; interval and loop are mutually exclusive and share the slot.
-  - **No auto time-lapse on boot**: `intervalSec` is a settings value (always >0) and no longer auto-starts shooting on launch/resume; it only resumes if the user left it running (`ui.intervalOn` flag), so an unattended converted unit never starts shooting by itself.
-- **Uniform 2x scale funnel**: `UiToken.SCALE = 2f`; every chrome dimension is authored at the original design value and multiplied through `UiToken.dp()/sp()`. All text uses `COMPLEX_UNIT_PX` — the cover panel has `font_scale=1.88`, so SP would be polluted by the system font scale a second time. Icon stroke widths, focus ring and spirit level scale with it; the composition grid is content, not chrome, and stays unscaled.
-- **In-view notices replace Toast**: `Toast.makeText` creates its own window outside the view tree, so it never inherits `root.rotation = 180f` and appeared upside down against the rotated UI. Notices are now a self-drawn TextView inside the root (near-solid dark fill, hairline stroke, rounded corners, 2x type, 2.2s auto fade-out), upright like everything else. "开始录像" / "录像已保存" / "已保存 IMG_…" verified upright on-device via screenshots.
-- **Tuning sheet**: opened by the tune key; 9 option rows (quality / fps / stabilization / white balance / grid / level / interval / loop segment / loop budget). At 2x the content is ~1078px tall vs the 422px panel, so it lives in a fixed 660×390 `ScrollView` viewport with the background on the ScrollView so it covers the whole viewport. The 5 white-balance chips overflow the row width, so that row alone scrolls horizontally (`HorizontalScrollView` + fixed 88px chip cells). The sheet's `elevation` sits above all chrome so it behaves as a proper modal over the top bar and shutter band.
-- **Info/QR page is now a modal card**: the old full-screen info page had broken touch mapping on the cover display ("返回相机"/back-to-camera untappable, BACK killed the activity and left the panel black). It is now a centered card like the tuning sheet (660×390 viewport over a translucent black backdrop); tapping the backdrop or "返回相机" closes it, the viewfinder keeps running underneath, and no BACK handling is needed. **The two QR codes sit side by side**: left "scan to bind the mini program" (`rcam://pair?...`), right "scan to join the hotspot" (`WIFI:T:WPA;S:...;P:...;;`, joinable directly by the iOS camera app; hidden while the hotspot is off), 240px each. The PIN is still used for QR and BLE auth, never shown as large text.
+The layout requirements themselves live in REQUIREMENTS.en.md §5; this section records only implementation notes and where the sizes come from.
 
-### 2.8 Lens self-selection on a folded, cover-only unit
+- **Uniform 2x scale funnel**: `UiToken.SCALE = 2f`; every chrome dimension is authored at the original design value and multiplied through `UiToken.dp()/sp()`. All text uses `COMPLEX_UNIT_PX` — the cover panel has `font_scale=1.88`, so SP would be polluted by the system font scale a second time. Icon stroke widths, focus ring and spirit level scale with it; the composition grid is a content aid and stays unscaled.
+- **Key sizes (design dp → actual px)**: status lamps and torch/tune keys 36 → 72, glyphs 16.5 → 33; mode-strip cells 60×30 → 120×60, labels 10sp → 20px; shutter button 36 → 72 (same height as the strip's 30+2×3), glyph 30 → 60; shutter-to-strip gap 12 → 24; zoom pill hit area 32 → 64, label box 28 → 56; album thumbnail stack 44 → 88 (outer frame 56×52); battery icon 24×13 → 48×26; tuning/info viewport 330×195 → 660×390; QR codes 120 → 240.
+- **REC badge dynamic centering**: after layout, `positionRecBadge()` measures `lampRow.right` and `torchButton.left` via `offsetDescendantRectToMyCoords`, takes the midpoint and applies `translationX`; two `addOnLayoutChangeListener`s recompute when the torch key hides or changes width. The fixed 36dp height matches the round keys, so it is vertically centered too.
+- **Battery centerline alignment**: `alignBattery()` measures the `centerY()` difference between `modeStrip` and `batteryRow` the same way and translates the whole row. Not a hard-coded margin.
+- **Battery drawing**: `GlyphView.Kind.BATTERY`, four discrete segments, lit count = ceil(level×4); while `charging=true` the empty segments light up one by one in a loop (450ms per segment). White `#F2FFFFFF`, red `#E53935` at ≤10%, grey `#7E7391` when unavailable. 3s refresh, read straight from `BatteryManager`, shown even before the service starts.
+  **Charging detection trusts only `EXTRA_PLUGGED != 0` from the sticky `ACTION_BATTERY_CHANGED`**: on this ROM `isCharging` always returns false and `EXTRA_STATUS` stays stuck at CHARGING after unplugging.
+- **In-view notices replace Toast**: `Toast.makeText` creates its own window and never inherits `root.rotation = 180f`, so it appeared upside down against the rotated UI. Notices are now a self-drawn TextView inside the root (near-solid dark fill, hairline stroke, rounded corners, 2x type, **2.2s** auto fade-out).
+- **Tuning sheet**: 9 `optionRow`s. At 2x the content exceeds the 422px panel height, so it lives in a fixed 660×390 `ScrollView` viewport with the background on the ScrollView so it covers the whole viewport. The 5 white-balance chips overflow the row width, so that row alone gets a `HorizontalScrollView` + fixed 44dp chip cells. The sheet's `elevation` sits above all chrome.
+  **A chip's `onClick` must put `onPick` on `Dispatchers.IO`** (see the §2.2 rule), then rebuild back on the main thread.
+- **Info/QR card**: the same centered modal as the tuning sheet (660×390 viewport + translucent black backdrop); tapping the backdrop or "back to camera" closes it, the viewfinder keeps running underneath, no BACK handling needed. The two QR codes sit side by side, 240px each.
+- **Self-drawn icons**: `GlyphView.Kind` = SHUTTER / RECORD / STOP / FLIP / FLASH / REMOTE / GEAR / POWER / BT / WEB / BATTERY — no bitmap assets. (GEAR / REMOTE / FLIP remain in the enum but are no longer used by any on-screen control.)
+- **Polling cadence**: 3s (battery + info-page refresh + cover-display arbitration watchdog), 1.5s (grid/level, covering external changes from web/BLE), 500ms (zoom pill highlight + REC timer), 120ms (shutter tick).
 
-When a foldable has its inner screen removed and the cover panel is the only display, the logical main camera may no longer see anything. On this unit CameraX reports `camera 0`: it opens and even streams frames, but every frame is black and the system log shows `ERROR_CAMERA_DEVICE`; vivo also pops "unfold the phone to use the camera" (shown by `com.vivo.daemonService/.cameraaction.server.CameraActionService`, now disabled on the system side - see section 10 of `大屏幕套件/vivo-XFlip-Root与SuperXflip修复记录.md`). `camera 1` is the one that actually delivers a picture.
+### 2.12 Cover-screen UI engineering traps (measured)
 
-The fallback is three layers deep and hard-codes no model:
-
-1. Mean luma is sampled from analysis frames (one Y byte every 257), and a lens still below 6 after 1.2 s of binding counts as "black".
-2. A black lens triggers a hop to the next one, at most one full round per session, so it never ping-pongs.
-3. As soon as a lens delivers a real picture, its index is stored in the `rcam` preference `goodLens` and reused on the next start, skipping the 1.2 s black window.
-
-The label reads "lens 2/2 · back #1", showing both the position and the camera id; pressing the lens button still overrides the automatic choice.
-
-### 2.9 Cover-panel UI engineering traps (measured during the 2x round)
-
-1. **LinearLayout WRAP_CONTENT nesting trap**: a weight=1 / width=0 child inside a WRAP_CONTENT parent gets re-measured against "leftover space", collapsing chip rows into one-character-wide vertical strips. Fix: give key columns an **explicit pixel width** (top-bar status column 320px), add `maxLines=1 + ellipsize=END` to chips, tighten padding/margins. 682px top-bar budget: 20 left + 320 status + 3×96 keys + 2×8 gaps + 16 right = 640 ≤ 682.
-2. **Z-order trap**: the tuning sheet viewport covers nearly the whole panel but is added to the layer **before** the top bar / shutter band, so the later chrome draws over it — first and last rows hidden, looking like "clipping / translucency". Fix: raise the sheet's `elevation` above all chrome and below notices. During debugging this was briefly misdiagnosed as a ScrollView scroll-restore issue; `scrollY` was in fact always 0.
-3. **ScrollView position restore**: after rebuilding children, ScrollView restores its old scroll offset during layout, overriding any `scrollTo(0,0)` issued before layout. Now `isSaveEnabled=false` plus manual `sheetScrollY` management (reset on open, preserved across chip picks).
+1. **LinearLayout WRAP_CONTENT nesting trap**: a weight=1 / width=0 child inside a WRAP_CONTENT parent gets re-measured against "leftover space", collapsing chip rows into one-character-wide vertical strips. Fix: explicit sizes for key columns, `maxLines=1 + ellipsize=END` on chips, tightened padding/margins. The top-bar status column uses `weight=1` to push the two keys to the far right instead of a hard-coded 320px.
+2. **Z-order trap**: the tuning sheet viewport covers nearly the whole panel but is added to the layer **before** the top bar / shutter band, so the later chrome draws over it — first and last rows hidden, looking like "clipping / translucency". Fix: raise the sheet's `elevation` above chrome and below notices. During debugging this was briefly misdiagnosed as a ScrollView scroll-restore issue; `scrollY` was in fact always 0.
+3. **ScrollView position restore**: after rebuilding children, ScrollView restores its old scroll offset during layout, overriding any `scrollTo(0,0)` issued before layout. Now `isSaveEnabled=false` plus manual `sheetScrollY` management (reset on open, preserved across chip picks, set again inside a `post`).
 4. **vivo ROM swallows app logs**: `Log.i` is completely invisible in logcat. Debugging uses a file trace instead (`getExternalFilesDir(null)/ui_trace.txt`; `uiTrace()` stays in the code).
-5. **Two coordinate systems on the cover panel**: `uiautomator dump` bounds are raw coordinates and can be fed straight to `input -d 1 tap`; `screencap` needs the physical display ID (`4630946993847360387`; `-d 1` fails with Status -2), and screenshots must be rotated 180° (PIL) to read upright. **Vertical direction is inverted**: scrolling the sheet down means `swipe` from small y to large y. A swipe starting inside a chip/row container gets swallowed by the child, and short swipes register as taps; the reliable lane is the blank column at the sheet's right edge.
+5. **★ Cover-panel coordinate systems (settled this round, superseding the old claim)**: `uiautomator dump` bounds are **left-right mirrored** relative to `screencap` and **cannot be tapped directly**. Convert with `tap_x = 682 - dump_center_x`, `tap_y = 422 - dump_center_y`.
+   Screenshots must use the physical uniqueId: `screencap -d 4630946993847360387 -p` (`-d 1` returns status −2); after PIL `rotate(180)` the file must be written to disk before viewing. Details in 交接 §7.1.
 6. **Verification timing**: notices only show for 2.2s and each adb command round-trips 1–2s, so "tap in one command, screencap in the next" always misses the window. Chain them in **one shell**: `input tap; sleep 1; screencap`.
-7. **The cover-display instance gets killed by the system**: after a chip pick triggers a rebuild, the display-1 MainActivity is occasionally reclaimed (cover panel goes black, only d0 remains in topResumedActivity). Recover with `am start --display 1 -n com.vivo.camera2pd/com.lzzyha.rcam.ui.MainActivity`. ROM behavior, not an app crash.
-8. **Inner-display duplicate resurrects on removal — truce strategy**: every cover launch makes the vivo ROM force-create a duplicate MainActivity on the inner display (display 0, `type=undefined`, rootTaskId under home), and any removal (`finish()`, `moveTaskToBack()`, `am stack remove`) instantly resurrects a fresh-taskId copy; fighting it with hops made the two copies ping-pong forever (87 hops in one trace). Final strategy: the inner copy **parks itself inert** in `onStart` once it sees it is not on the smallest physical display (`innerParked=true` + `moveTaskToBack` + decorView INVISIBLE) — never hops, never touches the service, preview, sensors or notices; the cover copy is the only real UI. Arbitration runs in `onStart`/`onResume`/the 3s watchdog (in `onCreate` the window is not attached and `display` always reads 0, so hopping from there self-loops). Display selection excludes virtual displays via `flags and FLAG_PRIVATE == 0` and picks the smallest physical panel (`Display.getType()` is a hidden API and does not compile).
-9. **Boot straight to the cover**: after `BootReceiver` starts the service it calls `launchCoverUi()`, using `ActivityOptions.launchDisplayId` to put MainActivity on the smallest physical display (SYSTEM_ALERT_WINDOW doubles as the background-activity exemption), so a reboot or package update lands on the viewfinder instead of a black cover. Verified on-device with a `MY_PACKAGE_REPLACED` broadcast: logcat `cover UI launched on display 1`.
+7. **Mode-switch verification cannot rely on the dump alone**: video/photo modes have no text labels, so the dump cannot show the selection difference — a screenshot of the shutter face / selection colour is mandatory. This once caused several rounds of misdiagnosing "swipe broken".
+8. **The cover-display instance gets killed by the system**: after a chip pick triggers a rebuild, the display-1 MainActivity is occasionally reclaimed. Recover with `am start --display 1 -n com.vivo.camera2pd/com.lzzyha.rcam.ui.MainActivity`. ROM behavior, not an app crash.
+9. **★ Inner-display duplicate resurrects on removal — truce strategy**: every cover launch makes the ROM force-create a duplicate MainActivity on the inner display (display 0), and any removal (`finish()`, `moveTaskToBack()`, `am stack remove`) instantly resurrects a fresh-taskId copy; fighting it with hops made the two copies ping-pong forever (87 hops in one trace) — what the user saw was a "freeze".
+   Final strategy: the inner copy **parks itself inert in `onStart`** once it sees it is not on the smallest physical display (`innerParked=true` + `moveTaskToBack(true)` + decorView INVISIBLE) — never hops, never touches the service, preview, sensors or notices.
+   **Arbitration timing**: must run in `onStart`/`onResume`/the 3s watchdog — in `onCreate` the window is not attached and `display` always reads 0, so hopping from there self-loops.
+   **Hidden-API avoidance**: `Display.getType()`/`TYPE_INTERNAL` are not in the SDK; virtual displays (`vivo_rms_screen`) are excluded via `flags and FLAG_PRIVATE == 0`, then the smallest physical panel is picked by `mode.physicalWidth * physicalHeight`.
+10. **Cover-panel orientation**: the cover is a 682×422 landscape panel. SuperXflip's rotate-watch switches `wm user-rotation -d 1` between lock 3 (portrait) and lock 0 (landscape) from the foreground app's `requestedOrientation`; this app declares `screenOrientation="landscape"`, so the cover switches to lock 0 while it is in front. `PreviewView` then computes its transform from rotation 0, and the portrait-era `applyCoverPreviewRotation()` (swapped layout + −90°, only active at secondary-display rotation 270) resets itself. The lock-0 natural landscape is 180° away from how the folded phone is held, hence `root.rotation = 180f`. Density 160 is pinned by the KernelSU `density160` module.
+
+### 2.13 Boot and cover-screen keep-alive (three layers)
+
+1. **`BootReceiver`**: see §2.1; after starting the service, `launchCoverUi()` lands directly on the cover.
+2. **Kiosk mode (default HOME + root watchdog)**: the in-app "action camera mode" button writes a marker file `/data/local/tmp/rcam_kiosk_req` (on/off); the KernelSU module `clkcam_kiosk`'s `service.sh` polls it as root every 3s.
+   - **Why so roundabout**: KernelSU only grants `com.android.shell`; the camera app has no su; editing the `.allowlist` file does nothing (grants are cached in a kernel hash table); the manager UI is Compose-rendered and uiautomator sees no nodes. → **App writes a file (no root needed) + root watchdog executes**.
+   - vivo's three interceptions: ① a non-system app as HOME gets flushed by the role-qualification check → `cmd role set-bypassing-role-qualification true`; ② **every Home press makes vivo re-certify the role and flush back to bbk.launcher2** → both launchers must be disabled and **re-asserted every round**; ③ the cover uses the `SECONDARY_HOME` category → the manifest must declare both HOME and SECONDARY_HOME.
+   - Source in-repo at `tools/kiosk_watchdog/{service.sh,module.prop}`; rollback: the in-app exit button / `echo off > marker file` / `touch /data/adb/modules/clkcam_kiosk/disable`.
+3. **Cover-copy truce self-healing**: see §2.12 item 9.
 
 ## 3. Web console (root `/`, `/ui` kept for compatibility)
 
-- One page, no framework, no build step, assembled as a string by `WebUiPage`. The camera side should not need a Node toolchain, and it must work offline.
+- One page, no framework, no build step, assembled as a string by `WebUiPage`. The camera side needs no Node toolchain and works offline.
 - Entry: **the root path `/` serves the console directly** (user: the link should work without `/ui`); `/ui` is kept for old bookmarks/QR codes and returns the identical page.
-- Login: no pairing code any more. When serving the page, the camera substitutes `__RCAM_TOKEN__` with its current token, so the browser is authenticated on load and the address bar is cleaned. Old `?c=<pin>` / `?t=<token>` links still work. The trade-off: anyone on the same LAN who can open that address can control the camera — part of the "trusted network" assumption.
+- Login: no pairing code required. When serving the page, the camera substitutes `__RCAM_TOKEN__` with its current token, so the browser is authenticated on load and the address bar is cleaned. Old `?c=<pin>` / `?t=<token>` links still work. The trade-off: anyone on the same LAN who can open that address can control the camera — part of the "trusted network" assumption.
 - Album: grid plus "Select", chosen items outlined in magenta with a check ring, and a bar with "Cancel / Download (n) / Delete (n)". Download is one zip; delete uses `DELETE`.
-- Viewer: swipe left/right for previous/next (horizontal travel >45px and clearly larger than vertical, so vertical scrolling still works; video pages are exempt), header shows "file name + n of total", desktop supports ← → Esc, reaching the loaded end fetches the next page and preloads one image on each side.
-- Status: `/status` every 2 seconds; the chip in the header reflects whether the BLE remote is attached — this is how the web page knows the Mini Program is still online.
+- Viewer: swipe left/right for previous/next (horizontal travel >45px and clearly larger than vertical; video pages are exempt), header shows "file name + n of total", desktop supports ← → Esc, reaching the loaded end fetches the next page and preloads one image on each side.
+- **Tuning panel**: quality, video fps, stabilization, white balance, interval period (with start/stop), loop segment and budget (with start/stop), plus zoom/focus/EV.
+- Status: `/status` every 2 seconds; the header chip reflects the BLE remote's connection. **When `previewLive=false` it shows "recording · preview paused" and drops preview polling to 2.5s** — no frozen frame pretending to be live.
 
 ## 4. Mini Program
 
@@ -139,105 +244,132 @@ In a released Mini Program, `wx.request` may only reach registered HTTPS domains
 
 - **BLE**: discovery, connect, auth, shutter, record start/stop, status, album metadata, delete.
 - **Image/video components**: point straight at the camera's HTTP service, built from the IP/port delivered over BLE and authenticated with `?t=<token>`.
-- **Live view**: the Mini Program cannot play MJPEG; "copy web address" opens `/ui` in a browser instead.
+- **Live view**: the Mini Program cannot play MJPEG; to watch the picture, "copy web address" opens it in Safari/a browser.
 
 ### 4.2 Device list and pairing
 
-- Local `rcam.devices` array of `{id, name, host, port, token, lastUsed}`. Legacy single-device keys `rcam.token` / `rcam.device` migrate on first launch, so existing users need not re-bind.
+- Local `rcam.devices` array of `{id, name, host, port, token, lastUsed}`. Legacy single-device keys `rcam.token` / `rcam.device` migrate on first launch.
 - Binding only via `wx.scanCode` on `rcam://pair?...`; there is no numeric entry.
 - The list sorts by `lastUsed`; `mergeDevices()` deduplicates by device id, fixing the earlier "bind twice, two rows" bug.
-- Row actions: `解绑` left, `连接` far right. Connect is the frequent action and belongs under the thumb; destructive actions stay inboard.
+- Row actions: `解绑` (unbind) left, `连接` (connect) far right.
 
 ### 4.3 Connection state and auto-reconnect
 
 - A badge next to battery: `已连接 -62dBm` / `信号弱` / `重连中…` / `已断开`, RSSI refreshed every 6 seconds.
 - `onShow` sends `STATUS` as a liveness probe; no `ST` within 4.5 seconds means the link is dead. `onHide` marks it explicitly, so returning always re-handshakes.
-- Reconnect ladder 1s → 2.5s → 5s → 8s → 12s, and "connected" is restored only on `AUTH OK`. Buttons stay disabled while reconnecting, so nobody taps into a dead link.
+- Reconnect ladder **1s → 2.5s → 5s → 8s → 12s** looping, and "connected" is restored only on `AUTH OK`. Shutter/record buttons stay disabled while reconnecting.
 - An explicit disconnect or unbind sets `manualClose` and stops auto-reconnect.
 - Session line: `本次连接 · 拍照 N 张 · 录像 M 段`, incremented on `OK PHOTO` / `OK RECSTOP` and reset on connect or re-bind.
+- On pairing timeout or a rotated PIN the binding is reset (`9e94b28`), so a dead token is not retried forever.
 
 ### 4.4 UI trade-offs
 
-- The album card and thumbnails are gone: loading large LAN images inside the Mini Program is slow and worse than the web page.
-- A status line above the four capture buttons states photo vs. recording instead of relying on button colour.
+- The album card and thumbnails are gone: loading large LAN images inside the Mini Program is slow. To view pictures, jump to the web page.
+- Four buttons: photo, start/stop recording, copy web address, disconnect. A status line above them states standby / capturing / recording explicitly instead of relying on colour.
 
 ## 5. iOS app (Y)
 
 - SwiftUI, iOS 16+, project generated by XcodeGen (no `.xcodeproj` in the repo, to avoid binary churn).
-- Discovery: Bonjour `_rcam._tcp`, QR scan, manual IP. When the QR carries hotspot credentials, `NEHotspotConfiguration` is used to join (falls back to a manual prompt when the capability is unavailable).
+- Discovery: Bonjour `_rcam._tcp`, QR scan, manual IP. When the QR carries hotspot credentials, `NEHotspotConfiguration` joins automatically (falls back to a manual prompt when the capability is unavailable).
 - Preview: a hand-written `multipart/x-mixed-replace` parser decoding frame by frame.
 - Album: grid, paging, long-press delete, save to Photos, video downloaded before playback.
-- Status: builds on the GitHub Actions macOS runner (Xcode 16.4, 0 errors); has not run on a device yet, and signing/team must be configured in Xcode once.
+- Status: builds on the GitHub Actions macOS runner (`.github/workflows/ios.yml`); **has not run on a device yet**; signing/team must be configured in Xcode once.
 
 ## 6. HTTP surface
 
+Port `8765` (increments when busy; the on-screen QR code is authoritative). Everything except `/`, `/ui`, `/health` and pairing requires `Authorization: Bearer <token>` or `?t=`.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | `/health` | liveness probe, no auth |
+| GET | `/` or `/ui` | built-in web console (identical page; root is the primary entry) |
 | GET | `/api/v1/info` | device info, capabilities, version |
 | POST | `/api/v1/pair` | exchange PIN for a token |
 | GET | `/api/v1/pairing` | current PIN and QR payload |
 | POST | `/api/v1/pairing/refresh` | rotate the PIN |
 | POST | `/api/v1/auth/rotate` | rotate the token |
-| GET | `/api/v1/status` | state, battery, free space, `remoteCount` |
+| GET | `/api/v1/status` | state, battery, free space, `remoteCount`, `loop*`, `interval*`, `previewLive`, `galleryAvailable` |
 | GET | `/api/v1/preview.mjpg` | MJPEG live stream |
-| GET | `/api/v1/preview.jpg` | single frame |
+| GET | `/api/v1/preview.jpg` | single frame (black-frame check: pure black mean≈0, healthy ≈97–145) |
 | POST | `/api/v1/photo` | capture, 201 with the new item |
 | POST | `/api/v1/record/start` / `stop` | recording control |
-| GET | `/api/v1/media?offset&limit` | paged album |
+| GET | `/api/v1/camera` | zoom/ev ranges and current values, focus lock, grid/level, job state |
+| POST | `/api/v1/zoom` | zoom (`{"ratio":0.6}`) |
+| POST | `/api/v1/focus` / `focus/cancel` | focus/meter, release lock |
+| POST | `/api/v1/ev` | exposure compensation |
+| POST | `/api/v1/overlay` | grid / spirit-level toggles |
+| POST | `/api/v1/interval/start` / `stop` | time-lapse control |
+| POST | `/api/v1/loop/start` / `stop` | loop control (`loopSec<=0` → 400 `loop_off`) |
+| GET | `/api/v1/media?offset&limit` | paged album (default limit 60, clamped 1–200) |
 | GET | `/api/v1/media/:id` | one item's metadata |
 | GET | `/api/v1/media/:id/thumb` / `file` | thumbnail / original (Range supported) |
 | GET | `/api/v1/media.zip?ids=` | streamed bulk download |
 | DELETE | `/api/v1/media/:id` | delete, including the gallery copy |
-| GET/PUT | `/api/v1/settings` | capture settings |
-| GET/POST | `/api/v1/hotspot`, `/hotspot/start`, `/hotspot/stop` | hotspot state and control |
-| GET | `/` or `/ui` | built-in web console (`?c=` / `?t=` supported; root is the primary entry, `/ui` kept for compatibility) |
+| GET / **PUT** | `/api/v1/settings` | read / change capture settings |
+| GET / POST | `/api/v1/hotspot`, `/hotspot/start`, `/hotspot/stop` | hotspot state and control |
+| GET/POST | `/api/v1/debug/sat/*` | **debug-only** SAT probes (`info`/`keys`/`attach`/`raw`/`raw/close`/`raw/sample`); all 404 in release |
 
-Everything except `/`, `/ui`, `/pair` and `/pairing` requires a bearer token (or `?t=`).
+> **★ Settings is `PUT`, not POST**; `/photo`, `/record/*`, `/loop/*`, `/interval/*`, `/zoom`, `/ev`, `/focus`, `/overlay` are all POST.
+
+`NodeSettings` fields: `photoQuality` (50–100), `videoQuality` (HD/FHD/UHD), `previewFps` (1–30), `previewWidth` (480–1920), `recordAudio`, `videoFps` (30/60), `stabilization`, `whiteBalance` (AUTO/DAYLIGHT/CLOUDY/INCANDESCENT/FLUORESCENT), `intervalSec`, `loopSec`, `loopMaxMb`.
+**`prerecOn` / `prerecSec` / `prerecActive` were removed with the pre-record feature**; old clients reading them get undefined.
 
 ## 7. BLE text protocol (summary)
 
 Service `7A1C0001-5B6E-4D2A-9F10-2C8A1B3D4E5F`, CMD `…0002…`, EVT `…0003…`, newline-delimited:
 
 ```
-HELLO <json>            → device information
-AUTH <pin|token>        → AUTH OK <token> / AUTH BAD <-1|n> / AUTH WAIT
+HELLO                   → HELLO <json> (name / last 6 of id / version / ip / port)
+AUTH <pin|token>        → AUTH OK [<token>] / AUTH BAD / ERR PIN
+PING                    → PONG                        (the three above need no auth)
 STATUS                  → ST <json>
 PHOTO                   → OK PHOTO
 REC START / REC STOP    → OK RECSTART / OK RECSTOP
-MEDIA / DEL …           → album metadata and deletion
-ERR <code>              → error
+MEDIA [offset] [limit]  → album metadata (defaults 0 / 10)
+DEL <id>                → delete
+anything else           → ERR CMD; unauthenticated → ERR AUTH
 ```
 
 Field-level detail is in [PROTOCOL.md](PROTOCOL.md) section 6.
 
-## 8. Testing
+## 8. Testing and verification
 
-- **28 JVM unit tests**: BleProtocol 7, ApiRoutes 16, OrientationMath 5, over real sockets or pure functions, no device needed.
-- **Device**: Lenovo TB322FC (Android 16, 1904×3040). Verified cold start with live preview, web login, photo/video, delete propagation, remote shutter feedback, thumbnail opening the system gallery, and no ANR when stopping the service.
-- **Web**: headless Edge driven over CDP for login, multi-select, swipe, unpair scenarios, with screenshots kept.
+- **40 JVM unit tests**: `ApiRoutesTest` 28, `BleProtocolTest` 7, `OrientationMathTest` 5. All over real sockets or pure functions, no device needed.
+  Command: `:app:testDebugUnitTest` (unambiguously spoofpd by default).
+- **Device**: converted vivo X Flip (V2256A / Android 15 / 682×422 cover). Verified: cold start with live picture, real-scene 0.6x, 4032×3024 photos, 4K recording and return to idle after stop, loop 10s×2 segments, time-lapse 2s×3 shots, photo after loop stop, web login and multi-select, delete propagation to the system gallery, whole-device gallery listing, remote shutter feedback, no ANR on service stop, rapid tuning-sheet taps without freezing, reboot landing directly on the cover.
+- Earlier protocol and album verification also ran on a Lenovo TB322FC (Android 16).
+- **Web**: headless browser + CDP scripts for login, multi-select, swipe scenarios.
 - **Mini Program**: preview builds via the WeChat devtools CLI, then a real device for BLE connect, reconnect and counters.
 - **iOS**: CI compile only; no on-device run yet.
 
-## 9. Known issues
+> **Verification discipline**: the build must be judged by the `BUILD SUCCESSFUL/FAILED` line (grep/tail misreads have deployed stale APKs before);
+> UI verification must confirm via screenshot what was actually tapped, never just a successful command return; verification screenshots and dumps are deleted after use.
 
-1. **First shot after a force-stop can time out.** If the process is killed abruptly, the camera HAL occasionally ends up half-dead: `takePicture` never calls back and the request fails after 20 seconds with "photo capture timed out". Now mitigated: the first failure force-rebuilds the session and retries exactly once (see §2.2); a second failure still surfaces the error.
-2. No preview while recording (device limitation).
-3. Background survival depends on the OEM ROM; for long sessions keep it charging and disable battery optimisation.
-4. Plain HTTP, and the web console logs in on open: trusted networks only.
-5. The hotspot password cannot be customised (system API, no root).
-6. Package `com.lzzyha.rcam` still differs from the display name "CLK相机" — historical.
+## 9. Known issues and limits
 
-## 10. Repositories
+1. **Remote preview freezes while recording** (this HAL's limitation, not a bug), honestly labelled via `previewLive`.
+2. **60fps is unobtainable**; the option stays but downgrades to 30 with a notice.
+3. **4K and 0.6x are mutually exclusive**; choosing 4K switches to the main camera automatically.
+4. **Photos carry no GPS Exif** (not implemented).
+5. Background survival depends on the OEM ROM; for long sessions keep it charging and disable battery optimisation.
+6. Plain HTTP, and the web console logs in on open: trusted networks only.
+7. The hotspot password cannot be customised (system API limitation).
+8. **Root is lost on reboot**: KernelSU loads via the temporary DirtyFrag exploit; after a reboot run `python tools/cover_recover.py` to restore it. The kiosk watchdog depends on root, so boot auto-start does not take effect until root is back.
+9. The Kotlin namespace `com.lzzyha.rcam` differs from the applicationId `com.vivo.camera2pd` — **this is deliberate** (HAL gating), not a leftover. The display name is still "CLK相机".
 
-- `CLKCamera` — camera app (this repo), including the web console.
-- `CLKCameraMiniapp` — WeChat Mini Program.
+## 10. Repositories and layout
+
+- `CLKCamera` (local `RmtCameraX`) — camera app (this repo), including the web console.
+- `CLKCameraMiniapp` (local `CLKMiniapp`) — WeChat Mini Program.
 - `RmtCameraY` — iOS remote.
 
 ```
 CLKCamera/
 ├── app/src/main/java/com/lzzyha/rcam/{core,ble,node,service,ui}
-├── app/src/test/            protocol and pure-logic tests
+├── app/src/test/            protocol and pure-logic tests (40)
+├── tools/                   deploy / recovery / kiosk watchdog / HAL analysis scripts
 ├── docs/PROTOCOL.md         HTTP and BLE protocol
+├── docs/交接.md             ★ the single handover entry (device specifics, disproven list)
 ├── docs/需求说明.md / REQUIREMENTS.en.md
 └── docs/设计说明.md / DESIGN.en.md
 ```
