@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private var gravityVec = FloatArray(3)
     private var sensorListener: android.hardware.SensorEventListener? = null
     private lateinit var loopBadge: TextView
+    private lateinit var prerecBadge: TextView
 
     private lateinit var addressView: TextView
     private lateinit var hotspotView: TextView
@@ -123,6 +124,8 @@ class MainActivity : ComponentActivity() {
     private var recTicking = false
     private var recStartedAt = 0L
     private var galleryAsked = false
+    // Set on the ROM-created inner-display duplicate: parked, inert, never hops.
+    private var innerParked = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -157,8 +160,45 @@ class MainActivity : ComponentActivity() {
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
+    /**
+     * Cover-display arbitration. This unit is used cover-only. The vivo ROM force-creates
+     * a duplicate of this Activity on the inner display for every cover launch, and
+     * resurrects any duplicate we remove — so instead of fighting, the inner copy parks
+     * itself (inert, hidden) and the cover copy stays the only real UI.
+     * Returns true when this instance is the parked inner duplicate (caller bails out).
+     */
+    private fun ensureCoverDisplay(from: String): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val dm = getSystemService(android.hardware.display.DisplayManager::class.java) ?: return false
+        // Display.getType() is hidden API; FLAG_PRIVATE marks virtual displays
+        // (vivo_rms_screen etc.) — exclude those, keep physical panels.
+        val cover = dm.displays
+            .filter { it.isValid && (it.flags and android.view.Display.FLAG_PRIVATE) == 0 }
+            .minByOrNull { it.mode.physicalWidth.toLong() * it.mode.physicalHeight }
+            ?: return false
+        val current = display?.displayId ?: return false
+        if (current == cover.displayId) return false
+        // Wrong display. This vivo ROM force-creates a duplicate of every launch on
+        // the inner display and RESURRECTS any task removed from there — fighting it
+        // (finish / moveTaskToBack / am stack remove) only spawns more copies. So the
+        // inner duplicate is left alive but inert: it parks itself once, hides its
+        // window content and never hops. The cover copy is the only real UI.
+        if (innerParked) return true
+        innerParked = true
+        uiTrace("display duplicate on=$current from=$from -> park (ROM resurrects removals)")
+        runCatching {
+            moveTaskToBack(true)
+            window.decorView.visibility = View.INVISIBLE
+        }
+        return true
+    }
+
     override fun onStart() {
         super.onStart()
+        // Arbitrate before touching the service or the preview: an inner duplicate
+        // that attaches first would steal the preview surface from the real cover UI.
+        // display is reliable here (window attached), unlike in onCreate.
+        if (innerParked || ensureCoverDisplay("onStart")) return
         if (!NodeState.running.value && !NodeState.starting.value) {
             if (hasPermission(Manifest.permission.CAMERA)) CameraServerService.start(this)
             else ensurePermissionsAndStart()
@@ -169,6 +209,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (innerParked || ensureCoverDisplay("onResume")) return
         // 从后台回来、服务被系统回收后，不用手点按钮，直接补起
         if (!NodeState.running.value && !NodeState.starting.value && hasPermission(Manifest.permission.CAMERA)) {
             CameraServerService.start(this)
@@ -337,6 +378,25 @@ class MainActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.START or Gravity.TOP,
             ).apply { topMargin = dp(52); leftMargin = dp(10) },   // same slot as intervalBadge: never coexist
+        )
+        // Pre-record standby badge: same slot as interval/loop (never coexist).
+        prerecBadge = text("", 11f, true, Gravity.CENTER).apply {
+            setTextColor(UiToken.ACCENT)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(UiToken.GLASS_HI)
+            }
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        layer.addView(
+            prerecBadge,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.TOP,
+            ).apply { topMargin = dp(52); leftMargin = dp(10) },
         )
         buildSettingsSheet()
         // At 2x the 9-row sheet exceeds the 422px panel height, so it lives in a
@@ -1299,6 +1359,19 @@ class MainActivity : ComponentActivity() {
         settingsSheet.addView(optionRow("循环容量", listOf("1024" to "1GB", "2048" to "2GB", "4096" to "4GB", "8192" to "8GB"), s.loopMaxMb.toString()) {
             service?.updateSettings(s.copy(loopMaxMb = it.toInt()))
         })
+        settingsSheet.addView(space(UiToken.S2))
+        // Pre-record: rolling buffer kept while idle; the shutter press keeps the
+        // footage from before the press. Costs standby power and (on this HAL)
+        // pauses the live preview while buffering — hence opt-in, default off.
+        settingsSheet.addView(optionRow("预录", listOf("false" to "关", "true" to "开"), s.prerecOn.toString()) {
+            val on = it.toBoolean()
+            service?.updateSettings(s.copy(prerecOn = on))
+            toast(if (on) "预录已开：缓冲最近 ${s.prerecSec}s（缓冲期间无实时预览）" else "预录已关")
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("预录时长", listOf("5" to "5秒", "10" to "10秒", "15" to "15秒", "30" to "30秒"), s.prerecSec.toString()) {
+            service?.updateSettings(s.copy(prerecSec = it.toInt()))
+        })
         settingsSheet.addView(space(UiToken.S3))
         settingsSheet.addView(text("点按画面外区域或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
             setTextColor(UiToken.TEXT_LO)
@@ -1312,7 +1385,7 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- spirit level
 
     private fun startLevelSensor() {
-        if (sensorListener != null) return
+        if (innerParked || sensorListener != null) return
         val sm = getSystemService(android.content.Context.SENSOR_SERVICE) as android.hardware.SensorManager
         val a = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) ?: return
         sensorManager = sm
@@ -1497,7 +1570,9 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.remoteCount.collect { render() } }
                 launch {
                     NodeState.notice.collect { msg ->
-                        if (msg.isNotEmpty()) {
+                        // Only the real cover UI consumes notices; the parked inner
+                        // duplicate would otherwise swallow them into an invisible window.
+                        if (msg.isNotEmpty() && !innerParked) {
                             toast(msg)
                             NodeState.notice.value = ""
                         }
@@ -1506,8 +1581,12 @@ class MainActivity : ComponentActivity() {
                 launch {
                     while (true) {
                         kotlinx.coroutines.delay(3000)
+                        if (innerParked) continue
                         if (infoLayer.visibility == View.VISIBLE) render()
                         if (cameraLayer.visibility == View.VISIBLE) refreshBattery()
+                        // The ROM can move a live activity to the inner display without
+                        // any lifecycle callback; park this copy so the cover stays real.
+                        ensureCoverDisplay("watchdog")
                     }
                 }
                 launch {
@@ -1562,6 +1641,16 @@ class MainActivity : ComponentActivity() {
                         if (::loopBadge.isInitialized && NodeState.loopActive.value) {
                             val sec = prefs.loadSettings().loopSec
                             loopBadge.text = "循环 ${sec}s · 已存 $n 段 · 点按停止"
+                        }
+                    }
+                }
+                launch {
+                    NodeState.prerecActive.collect { active ->
+                        if (::prerecBadge.isInitialized) {
+                            prerecBadge.visibility = if (active) View.VISIBLE else View.GONE
+                            if (active) {
+                                prerecBadge.text = "预录待机 · 缓冲 ${prefs.loadSettings().prerecSec}s"
+                            }
                         }
                     }
                 }
@@ -1738,6 +1827,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun attachPreview() {
+        // The parked inner duplicate must never steal the preview surface.
+        if (innerParked) return
         val service = CameraServerService.current ?: return
         if (previewAttached) return
         service.attachPreview(previewView.surfaceProvider)

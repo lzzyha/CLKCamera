@@ -41,6 +41,14 @@ class MediaRepository(rootDir: File) {
             ?.sortedBy { it.lastModified() }
             ?: emptyList()
 
+    /** Pre-record buffer segments: tiny rolling clips, kept out of the user album. */
+    fun newPrerecFile(): File = File(root, "PREC_${stamp()}.mp4")
+
+    fun prerecFilesOldestFirst(): List<File> =
+        root.listFiles { f -> f.isFile && f.name.startsWith("PREC_") && f.name.endsWith(".mp4") }
+            ?.sortedBy { it.lastModified() }
+            ?: emptyList()
+
     fun totalCount(): Int = listFiles().size
 
     fun list(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> {
@@ -74,7 +82,11 @@ class MediaRepository(rootDir: File) {
     fun refresh(): Unit = synchronized(metaCache) { metaCache.clear() }
 
     private fun listFiles(): List<File> =
-        root.listFiles { f -> f.isFile && f.name.substringAfterLast('.', "").lowercase(Locale.US) in EXTENSIONS }
+        root.listFiles { f ->
+            f.isFile && f.name.substringAfterLast('.', "").lowercase(Locale.US) in EXTENSIONS &&
+                // Pre-record buffer clips are scratch files, never album entries.
+                !f.name.startsWith("PREC_")
+        }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
 

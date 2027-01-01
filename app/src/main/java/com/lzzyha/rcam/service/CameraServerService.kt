@@ -71,7 +71,9 @@ class CameraServerService : LifecycleService() {
     fun toggleRecording(): Boolean {
         val node = backend ?: return false
         return runCatching {
-            if (node.cameraState()?.isRecording == true) {
+            // Judge by the user-visible recording state, not the raw HAL flag: the
+            // pre-record buffer also sets isRecording while merely standing by.
+            if (com.lzzyha.rcam.node.NodeState.recording.value) {
                 node.stopRecording()
                 false
             } else {
@@ -139,6 +141,12 @@ class CameraServerService : LifecycleService() {
     fun stopLoop() { runCatching { backend?.stopLoop() } }
 
     fun loopActive(): Boolean = runCatching { backend?.loopActive() == true }.getOrDefault(false)
+
+    fun prerecActive(): Boolean = runCatching { backend?.prerecActive() == true }.getOrDefault(false)
+
+    fun startPrerec(): Boolean = runCatching { backend?.startPrerec() == true }.getOrDefault(false)
+
+    fun stopPrerec() { runCatching { backend?.stopPrerec() } }
 
     // Wi-Fi switches (hotspot ↔ home router) change the address clients must use;
     // republish on any default-network change so the IP line/QR never go stale.
@@ -256,6 +264,9 @@ class CameraServerService : LifecycleService() {
                 delay(2500)
                 publishState()
                 updateNotification()
+                // Pre-record standby: give the idle session a moment to settle,
+                // then roll the buffer if the user switched it on.
+                if (prefs.loadSettings().prerecOn) node.startPrerec()
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startup failed", t)

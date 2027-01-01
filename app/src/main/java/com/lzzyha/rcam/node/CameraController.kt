@@ -522,6 +522,21 @@ class CameraController(
 
     fun capturePhoto(target: File) = onCamera {
         if (isRecording) throw IllegalStateException("cannot take a photo while recording")
+        try {
+            capturePhotoOnce(target)
+        } catch (first: IllegalStateException) {
+            // Known HAL quirk: after the process was force-killed, the first shot can
+            // hang until the 20s timeout. Force a fresh session and retry exactly once
+            // instead of surfacing an error the user can only fix by restarting the app.
+            android.util.Log.w("RCam-Camera", "photo attempt failed (${first.message}); rebinding and retrying once")
+            target.delete()
+            runCatching { bindIdleInternal(force = true) }
+            capturePhotoOnce(target)
+        }
+    }
+
+    /** Single shutter attempt; throws on timeout, callback error or empty output. */
+    private fun capturePhotoOnce(target: File) {
         val capture = imageCapture ?: throw IllegalStateException("camera is busy")
         // Orientation may have changed since the use case was bound (and the display may
         // be rotation-locked), so read the sensor right before the shot.

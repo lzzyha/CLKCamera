@@ -62,6 +62,7 @@ class BootReceiver : BroadcastReceiver() {
             if (done) return
             if (startService()) {
                 done = true
+                launchCoverUi(context)
                 pending.finish()
                 return
             }
@@ -75,6 +76,31 @@ class BootReceiver : BroadcastReceiver() {
             }
         }
         tryStart()
+    }
+
+    /**
+     * Action-cam boot: bring the viewfinder up on the cover display right away, so a
+     * reboot lands on the camera instead of a black cover. SYSTEM_ALERT_WINDOW (already
+     * required for the service autostart) doubles as the background-activity exemption.
+     */
+    private fun launchCoverUi(context: Context) {
+        runCatching {
+            val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+            // FLAG_PRIVATE marks virtual displays; keep only physical panels.
+            val cover = dm?.displays
+                ?.filter { it.isValid && (it.flags and android.view.Display.FLAG_PRIVATE) == 0 }
+                ?.minByOrNull { it.mode.physicalWidth.toLong() * it.mode.physicalHeight }
+            val intent = Intent(context, com.lzzyha.rcam.ui.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (cover != null && android.os.Build.VERSION.SDK_INT >= 26) {
+                val options = android.app.ActivityOptions.makeBasic()
+                options.launchDisplayId = cover.displayId
+                context.startActivity(intent, options.toBundle())
+            } else {
+                context.startActivity(intent)
+            }
+            Log.i(TAG, "cover UI launched on display ${cover?.displayId}")
+        }.onFailure { Log.w(TAG, "cover UI launch failed: ${it.message}") }
     }
 
     private fun notifyTapToStart(context: Context) {

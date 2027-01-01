@@ -42,4 +42,7 @@ object NodeState {
     /** Node-driven loop recording: active flag + finished segments this run. */
     val loopActive = MutableStateFlow(false)
     val loopSegments = MutableStateFlow(0)
+
+    /** Pre-record buffer rolling while idle (dashcam standby). */
+    val prerecActive = MutableStateFlow(false)
 }

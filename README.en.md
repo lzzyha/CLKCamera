@@ -12,7 +12,8 @@ There is nothing remote-specific in the camera: any HTTP client can drive it (se
 
 ## Features
 
-- **Ready on launch.** The foreground service starts with the app and recovers after a reboot or a system kill (`BootReceiver` retries three times to cover permissions and channels that are not ready right after boot).
+- **Ready on launch.** The foreground service starts with the app and recovers after a reboot or a system kill (`BootReceiver` retries three times to cover permissions and channels that are not ready right after boot), and brings the viewfinder straight up on the cover display — no manual tap needed.
+- **Pre-record.** A settings toggle (off by default) with a 5/10/15/30s buffer. When on, the saved clip includes the N seconds before the record shutter was pressed (lossless concat, no re-encode); standby shows a "pre-record" badge on the cover.
 - **Viewfinder.** CameraX `ImageAnalysis` → JPEG → `multipart/x-mixed-replace` (MJPEG), 10 fps at 960 wide by default, configurable.
 - **Photo / video.** `ImageCapture` and `VideoCapture` (FHD default; HD/UHD/SD available). Recording runs on its own `rcam-video` thread, so stop-to-ready is about 0.2–0.4s.
 - **Remote shutter feedback.** A shutter from any source makes the camera screen flash white, bounce the shutter key and show "已拍照".
