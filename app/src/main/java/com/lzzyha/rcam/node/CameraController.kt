@@ -155,6 +155,70 @@ class CameraController(
     /** Last lens that actually produced light, so the next launch opens straight onto it. */
     private val prefs = context.getSharedPreferences("rcam", Context.MODE_PRIVATE)
 
+    /**
+     * 4K policy (user decision 2027-01-01): UHD recording runs on the main logical lens
+     * (cam0, minZoom 1x) even though the default ultra-wide lens (cam1) owns the 0.6x step.
+     * While videoQuality == UHD the session pins to the first rear lens whose encoder list
+     * includes UHD; dropping back to FHD/HD restores the remembered lens and 0.6x.
+     */
+    @Volatile
+    private var uhdLensIndex: Int? = null
+
+    /** True while the 4K policy has the session pinned to the UHD-capable lens. */
+    @Volatile
+    var uhdPinned: Boolean = false
+        private set
+
+    private fun wantsUhd(): Boolean = settings.videoQuality.uppercase() == "UHD"
+
+    /** Index of a rear lens that can actually encode UHD, or null if none can. */
+    private fun findUhdLensIndex(): Int? {
+        val list = cameraInfos()
+        for (i in list.indices) {
+            val info = list[i]
+            if (facing(info) != CameraSelector.LENS_FACING_BACK) continue
+            val ok = runCatching { Quality.UHD in QualitySelector.getSupportedQualities(info) }.getOrDefault(false)
+            if (ok) return i
+        }
+        return null
+    }
+
+    /**
+     * Applies the 4K lens policy. Returns true when the lens changed, so the caller knows
+     * a forced rebind is required. Pinning clamps zoom to the lens floor (no 0.6x on cam0);
+     * unpinning restores the remembered working lens and its zoom range.
+     */
+    private fun applyUhdLensPolicy(): Boolean {
+        if (isRecording || isSaving) return false
+        if (wantsUhd()) {
+            if (uhdPinned) return false
+            val idx = findUhdLensIndex() ?: return false
+            uhdLensIndex = idx
+            if (lensIndex != idx) {
+                lensIndex = idx
+                effectiveZoom = effectiveZoom.coerceAtLeast(1f)
+                zoomChangedAt = SystemClock.elapsedRealtime()
+                uhdPinned = true
+                NodeState.notice.value = "4K 录像使用主摄（1x 起），0.6x 暂不可用"
+                android.util.Log.i("RCam-Camera", "UHD policy: pinned to lens #$idx (${cameraIdOf(cameraInfos()[idx])})")
+                return true
+            }
+            uhdPinned = true
+            return false
+        }
+        if (!uhdPinned) return false
+        uhdPinned = false
+        uhdLensIndex = null
+        val list = cameraInfos()
+        val restored = savedLensIndex(list.size)
+        val changed = lensIndex != restored
+        lensIndex = restored
+        zoomChangedAt = SystemClock.elapsedRealtime()
+        NodeState.notice.value = "已切回超广角镜头，0.6x 恢复"
+        android.util.Log.i("RCam-Camera", "UHD policy: restored lens #$restored")
+        return changed
+    }
+
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
         previewProvider = surfaceProvider
         preview?.let { runCatching { it.setSurfaceProvider(surfaceProvider) } }
@@ -183,6 +247,10 @@ class CameraController(
     /** Cycles to the next physical/logical camera; returns a human label for the UI. */
     fun switchLens(): String {
         if (isRecording) return lensLabel()
+        if (uhdPinned) {
+            NodeState.notice.value = "4K 模式固定主摄，切回 1080p 后可换镜头"
+            return lensLabel()
+        }
         val list = cameraInfos()
         if (list.isNotEmpty()) {
             lensIndex = (lensIndex + 1) % list.size
@@ -376,6 +444,7 @@ class CameraController(
         )
         lensIndex = savedLensIndex(list.size)
         probeBudget = list.size
+        applyUhdLensPolicy()
         bindIdleInternal(force = true)
     }
 
@@ -423,7 +492,10 @@ class CameraController(
 
     fun applySettings(updated: NodeSettings) = onCamera {
         settings = updated
-        if (!isRecording && !isSaving) bindIdleInternal(force = true)
+        if (!isRecording && !isSaving) {
+            applyUhdLensPolicy()
+            bindIdleInternal(force = true)
+        }
     }
 
     fun capturePhoto(target: File) = onCamera {
@@ -744,6 +816,8 @@ class CameraController(
     private fun skipIfDark(nv21: ByteArray, ySize: Int, now: Long): Boolean {
         if (!darkSkipEnabled) return false
         if (isRecording || isSaving) return false
+        // The 4K policy deliberately picked this lens; hopping away would silently undo it.
+        if (uhdPinned) return false
         if (now - bindAt < 1200) return false
         // Below 1x the logical camera hands off to its ultra-wide lens; black frames there are
         // a zoom problem, not a dead lens, so never hop lenses (or reset zoom) because of them.
@@ -762,8 +836,9 @@ class CameraController(
         if (samples == 0) return false
         val avg = (sum / samples).toInt()
         if (avg >= DARK_LEVEL) {
-            // This lens sees light; start straight on it next time.
-            rememberLens(lensIndex)
+            // This lens sees light; start straight on it next time. Never let the temporary
+            // 4K pin overwrite the remembered everyday (ultra-wide) lens.
+            if (!uhdPinned) rememberLens(lensIndex)
             return false
         }
         if (probeBudget <= 0) return false
