@@ -113,6 +113,9 @@ class MainActivity : ComponentActivity() {
     // Full-screen dim behind the tune sheet: makes "tap outside to close" a real,
     // visible target (the bare 660x390 card left only an ~11px rim to hit).
     private lateinit var settingsBackdrop: FrameLayout
+    // Four-state flash picker: tapping the flash key opens this modal instead of cycling.
+    private lateinit var flashBackdrop: FrameLayout
+    private lateinit var flashCard: LinearLayout
     private lateinit var intervalBadge: TextView
     private var sensorManager: android.hardware.SensorManager? = null
     private var accel: android.hardware.Sensor? = null
@@ -198,6 +201,7 @@ class MainActivity : ComponentActivity() {
                 }
                 when {
                     galleryPanel.handleBack() -> Unit   // viewer → select mode → gallery closed
+                    flashBackdrop.visibility == View.VISIBLE -> hideFlashSheet()
                     settingsBackdrop.visibility == View.VISIBLE -> settingsBackdrop.visibility = View.GONE
                     infoLayer.visibility == View.VISIBLE -> showInfo(false)
                     evPanel.visibility == View.VISIBLE -> hideEvPanel()
@@ -515,17 +519,21 @@ class MainActivity : ComponentActivity() {
         }
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // The lamp area doubles as the info/QR entry (user request: drop the gear).
-            isClickable = true
-            setOnClickListener { showInfo(true) }
+            // weight=1 stretches this column across the whole left half of the top bar.
+            // It must NOT be clickable: the info/QR hitbox belongs to lampRow alone,
+            // otherwise taps in the empty band above/right of the lamps open the QR page.
             // Lamps match the torch/tune keys: same 36dp glass circle, 16.5dp glyph
             // (user: "三个图标与两个按钮大小一致"). Tint still signals live vs gray.
             lampRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.TOP
+                // Only the three lamp tiles themselves open info/QR (exact 114x36dp hitbox).
+                isClickable = true
+                setOnClickListener { showInfo(true) }
                 listOf(serviceIcon, remoteIcon, webIcon).forEachIndexed { i, icon ->
                     val tile = FrameLayout(this@MainActivity).apply {
                         background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
+                        isClickable = false   // events bubble to lampRow, no extra shadow hitbox
                         addView(icon, FrameLayout.LayoutParams(dp(16.5f).toInt(), dp(16.5f).toInt(), Gravity.CENTER))
                     }
                     addView(tile, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
@@ -548,7 +556,7 @@ class MainActivity : ComponentActivity() {
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
             background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
-            setOnClickListener { cycleFlashMode() }
+            setOnClickListener { toggleFlashSheet() }
             applyRipple(this)
             isClickable = true
         }
@@ -902,6 +910,8 @@ class MainActivity : ComponentActivity() {
         refreshBattery()
         refreshModeStrip()
         refreshShutterForMode()
+        // Added last so the flash picker sits above every chrome view in the layer.
+        buildFlashSheet(layer)
         return layer
     }
 
@@ -1262,6 +1272,7 @@ class MainActivity : ComponentActivity() {
                         // While the sheet is open, a tap on the bare preview closes it
                         // instead of stealing focus.
                         if (settingsBackdrop.visibility == View.VISIBLE) settingsBackdrop.visibility = View.GONE
+                        else if (flashBackdrop.visibility == View.VISIBLE) hideFlashSheet()
                         else doFocus(downX, downY, lock = false)
                     }
                     true
@@ -1409,6 +1420,7 @@ class MainActivity : ComponentActivity() {
             settingsBackdrop.visibility = View.GONE
             uiTrace("sheet closed")
         } else {
+            if (flashBackdrop.visibility == View.VISIBLE) hideFlashSheet()
             rebuildSettingsSheet()
             sheetScrollY = 0
             settingsScroll.scrollTo(0, 0)
@@ -2191,17 +2203,146 @@ class MainActivity : ComponentActivity() {
     }
 
 
-    /** Cycles the four flash states in place: OFF -> TORCH -> ON -> AUTO -> OFF. */
-    private fun cycleFlashMode() {
-        val service = CameraServerService.current ?: return
-        if (!service.hasFlash()) {
+    // ---------------------------------------------------------------- flash picker
+
+    /** Builds the modal container; rows are rebuilt on open to reflect the live mode. */
+    private fun buildFlashSheet(layer: FrameLayout) {
+        flashCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(UiToken.S3), dp(UiToken.S2), dp(UiToken.S3), dp(UiToken.S2))
+            isClickable = true   // swallow touches so the picker never triggers focus
+            background = GradientDrawable().apply {
+                cornerRadius = dp(UiToken.S4).toFloat()
+                setColor(0xF01A1D24.toInt())
+                setStroke(dp(1), UiToken.HAIRLINE)
+            }
+        }
+        flashBackdrop = FrameLayout(this).apply {
+            setBackgroundColor(0xB3000000.toInt())
+            isClickable = true   // tap anywhere outside the card dismisses
+            setOnClickListener { hideFlashSheet() }
+            elevation = dp(6).toFloat()
+            addView(
+                flashCard,
+                FrameLayout.LayoutParams(dp(186), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            )
+            visibility = View.GONE
+        }
+        layer.addView(
+            flashBackdrop,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    private fun rebuildFlashCard() {
+        val current = FlashMode.from(CameraServerService.current?.flashMode() ?: "OFF")
+        flashCard.removeAllViews()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            text("闪光灯", 14f, true, Gravity.START),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        header.addView(pill("返回相机") { hideFlashSheet() })
+        flashCard.addView(header)
+        flashCard.addView(space(UiToken.S2))
+        val items = listOf(
+            FlashMode.OFF to "不闪光",
+            FlashMode.TORCH to "持续补光",
+            FlashMode.ON to "拍照时闪光",
+            FlashMode.AUTO to "暗光下闪光",
+        )
+        for (row in 0..1) {
+            val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (col in 0..1) {
+                val (mode, hint) = items[row * 2 + col]
+                val selected = mode == current
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    setPadding(dp(UiToken.S1), dp(UiToken.S2), dp(UiToken.S1), dp(UiToken.S2))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(UiToken.S3).toFloat()
+                        setColor(if (selected) UiToken.ACCENT else UiToken.SOLID)
+                    }
+                    setOnClickListener { selectFlashMode(mode) }
+                }
+                cell.addView(
+                    GlyphView(this).apply {
+                        kind = GlyphView.Kind.FLASH
+                        flashMode = mode.key
+                        tint = if (selected) UiToken.ON_ACCENT else UiToken.TEXT_HI
+                    },
+                    LinearLayout.LayoutParams(dp(16f).toInt(), dp(16f).toInt()).apply {
+                        bottomMargin = dp(UiToken.S1)
+                    },
+                )
+                cell.addView(text(
+                    if (mode == FlashMode.ON) "强制亮" else mode.label,
+                    9.5f, true, Gravity.CENTER,
+                ).apply {
+                    setTextColor(if (selected) UiToken.ON_ACCENT else UiToken.TEXT_HI)
+                    includeFontPadding = false
+                    setPadding(0, 0, 0, 0)
+                    maxLines = 1
+                })
+                cell.addView(text(hint, 8f, false, Gravity.CENTER).apply {
+                    setTextColor(if (selected) UiToken.ON_ACCENT else UiToken.TEXT_LO)
+                    includeFontPadding = false
+                    setPadding(0, 0, 0, 0)
+                    maxLines = 1
+                })
+                grid.addView(cell, LinearLayout.LayoutParams(0, dp(56)).apply {
+                    weight = 1f
+                    if (col > 0) leftMargin = dp(UiToken.S2)
+                })
+            }
+            flashCard.addView(grid, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { if (row > 0) topMargin = dp(UiToken.S2) })
+        }
+    }
+
+    private fun toggleFlashSheet() {
+        if (flashBackdrop.visibility == View.VISIBLE) {
+            hideFlashSheet()
+            return
+        }
+        val service = CameraServerService.current
+        if (service == null || !service.hasFlash()) {
             toast("这台设备没有闪光灯")
             return
         }
-        val mode = FlashMode.from(service.nextFlashMode())
+        if (settingsBackdrop.visibility == View.VISIBLE) settingsBackdrop.visibility = View.GONE
+        if (infoLayer.visibility == View.VISIBLE) showInfo(false)
+        if (evPanel.visibility == View.VISIBLE) hideEvPanel()
+        rebuildFlashCard()
+        flashBackdrop.visibility = View.VISIBLE
+        flashBackdrop.bringToFront()
+        uiTrace("flash menu opened")
+    }
+
+    private fun hideFlashSheet() {
+        if (flashBackdrop.visibility == View.VISIBLE) uiTrace("flash menu closed")
+        flashBackdrop.visibility = View.GONE
+    }
+
+    private fun selectFlashMode(mode: FlashMode) {
+        val service = CameraServerService.current
+        hideFlashSheet()
+        if (service == null || !service.hasFlash()) {
+            toast("这台设备没有闪光灯")
+            return
+        }
+        service.setFlashMode(mode.key)
         paintFlashButton(mode.key)
         toast("闪光灯：${mode.label}")
-        uiTrace("flashMode -> ${mode.key}")
+        uiTrace("flashMode -> ${mode.key} (menu)")
     }
 
     /** Repaints only the flash key's glyph mark and tint; its position/size/hitbox never change. */
@@ -2293,6 +2434,10 @@ class MainActivity : ComponentActivity() {
     private fun showInfo(show: Boolean) {
         // Modal overlay: the viewfinder stays visible underneath (and keeps running);
         // tapping the dark backdrop or 返回相机 closes it.
+        if (show) {
+            hideFlashSheet()
+            if (settingsBackdrop.visibility == View.VISIBLE) settingsBackdrop.visibility = View.GONE
+        }
         infoLayer.visibility = if (show) View.VISIBLE else View.GONE
         if (show) (infoLayer as? FrameLayout)?.getChildAt(0)?.let { (it as? ScrollView)?.scrollTo(0, 0) }
     }

@@ -1,8 +1,9 @@
 package com.lzzyha.rcam.node
 
 /**
- * Four-state flash selector for the on-camera key, cycled in this order:
- * OFF -> TORCH -> ON -> AUTO -> OFF.
+ * Four-state flash selector for the on-camera key. Tapping the key opens a menu
+ * where the user picks one of these states directly (no cycling); [next] remains
+ * available for programmatic callers.
  *
  * OFF   : LED stays dark, no flash on capture.
  * TORCH : LED stays on continuously (fill light / flashlight) via the root sysfs watcher.

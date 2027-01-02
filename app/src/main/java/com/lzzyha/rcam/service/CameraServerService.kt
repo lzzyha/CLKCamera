@@ -93,6 +93,11 @@ class CameraServerService : LifecycleService() {
         backend?.cameraState()?.nextFlashMode()?.key ?: "OFF"
     }.getOrDefault("OFF")
 
+    /** Direct selection from the on-camera flash menu (no cycling). */
+    fun setFlashMode(key: String): String = runCatching {
+        backend?.cameraState()?.setFlashMode(com.lzzyha.rcam.node.FlashMode.from(key))?.key ?: "OFF"
+    }.getOrDefault("OFF")
+
     fun lastMedia(): MediaEntry? = runCatching { backend?.listMedia(0, 1)?.second?.firstOrNull() }.getOrNull()
 
     fun mediaFileOf(entry: MediaEntry): File? = runCatching { backend?.mediaFile(entry.id) }.getOrNull()
