@@ -40,7 +40,8 @@ import kotlin.math.roundToInt
  *    MediaStore source the web album uses; falls back to our own captures when the
  *    media permission is off);
  *  - tap a cell → full-screen viewer, swipe left/right for prev/next, 返回 (or the
- *    back gesture) closes it;
+ *    back gesture) closes it, 删除 (two-step confirm) moves the shown item into the
+ *    recycle bin and shows the next one (closes when the album is empty);
  *  - 选择 → multi-select, 全选, 删除 (two-step confirm, then a live-progress batch that
  *    copies into the recycle bin; rows that refuse to go are reported, never a system
  *    consent dialog — that dialog cannot be tapped on the flipped cover panel);
@@ -76,6 +77,8 @@ internal class GalleryPanel(
     // viewer
     private var viewerIndex = -1
     private var viewerGeneration = 0
+    private var viewerConfirmDelete = false
+    private var viewerDeleting = false
     private var downX = 0f
     private var downY = 0f
 
@@ -120,6 +123,9 @@ internal class GalleryPanel(
     private val videoView: VideoView
     private val viewerCaption: TextView
     private val viewerBack: TextView
+    // Created at declaration (not in init) so the reset runnable below may capture it.
+    private val viewerDelete: TextView =
+        actionButton("删除", UiToken.REC_SOLID, Color.WHITE) { onViewerDeleteTap() }
 
     private val trashRoot: FrameLayout
     private val trashTitle: TextView
@@ -138,6 +144,12 @@ internal class GalleryPanel(
         if (confirmClear) {
             confirmClear = false
             renderTrashHeader()
+        }
+    }
+    private val viewerConfirmReset = Runnable {
+        if (viewerConfirmDelete) {
+            viewerConfirmDelete = false
+            if (!viewerDeleting) viewerDelete.text = "删除"
         }
     }
 
@@ -229,6 +241,10 @@ internal class GalleryPanel(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
             addView(viewerCaption, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(viewerDelete, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = d(3) })
         }
         viewer = FrameLayout(activity).apply {
             setBackgroundColor(Color.BLACK)
@@ -341,6 +357,7 @@ internal class GalleryPanel(
         selected.clear()
         viewer.visibility = View.GONE
         viewerIndex = -1
+        resetViewerDelete()
         trashOpen = false
         trashRoot.visibility = View.GONE
         root.visibility = View.VISIBLE
@@ -371,7 +388,7 @@ internal class GalleryPanel(
     fun handleBack(): Boolean {
         // Swallow back while a delete batch is copying: letting the panel close mid-batch
         // would leave the user with no idea whether it finished.
-        if (deleting) return true
+        if (deleting || viewerDeleting) return true
         if (viewer.visibility == View.VISIBLE) {
             closeViewer()
             return true
@@ -817,6 +834,7 @@ internal class GalleryPanel(
         if (index !in entries.indices) return
         viewerIndex = index
         viewer.visibility = View.VISIBLE
+        resetViewerDelete()
         showViewerEntry()
     }
 
@@ -827,13 +845,78 @@ internal class GalleryPanel(
         imageView.setImageDrawable(null)
         viewerIndex = -1
         viewer.visibility = View.GONE
+        resetViewerDelete()
     }
 
     private fun stepViewer(delta: Int) {
+        if (viewerDeleting) return
         val next = viewerIndex + delta
         if (next !in entries.indices) return
         viewerIndex = next
+        resetViewerDelete()
         showViewerEntry()
+    }
+
+    /** Drops the pending confirm state and restores the viewer delete pill label. */
+    private fun resetViewerDelete() {
+        root.removeCallbacks(viewerConfirmReset)
+        viewerConfirmDelete = false
+        if (!viewerDeleting) viewerDelete.text = "删除"
+    }
+
+    private fun onViewerDeleteTap() {
+        if (viewerDeleting) return
+        val entry = entries.getOrNull(viewerIndex) ?: return
+        if (!viewerConfirmDelete) {
+            viewerConfirmDelete = true
+            viewerDelete.text = "确认删除"
+            root.removeCallbacks(viewerConfirmReset)
+            root.postDelayed(viewerConfirmReset, 3000)
+            return
+        }
+        root.removeCallbacks(viewerConfirmReset)
+        viewerConfirmDelete = false
+        deleteViewerEntry(entry)
+    }
+
+    /**
+     * Moves the single photo on screen into the recycle bin (two-step confirm above) and
+     * advances to whatever slides into its slot; the viewer closes when the album is empty.
+     */
+    private fun deleteViewerEntry(entry: MediaEntry) {
+        if (viewerDeleting) return
+        val service = CameraServerService.current
+        if (service == null) {
+            notice("相机服务未运行")
+            resetViewerDelete()
+            return
+        }
+        viewerDeleting = true
+        viewerDelete.text = "删除中…"
+        activity.lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                // Same order as the grid batch: copy into the bin first, then drop the original.
+                val item = runCatching { service.trashPrepare(entry) }.getOrNull() ?: return@withContext false
+                if (runCatching { service.deleteForTrash(entry) }.getOrDefault(false)) {
+                    runCatching { service.trashCommit(item) }
+                    true
+                } else {
+                    runCatching { service.trashAbort(item) }
+                    false
+                }
+            }
+            viewerDeleting = false
+            resetViewerDelete()
+            if (!ok) {
+                notice("无法删除这一项")
+                return@launch
+            }
+            notice("已移入回收站")
+            removeEntries(setOf(entry.id))
+            // Still open means the neighbour took this slot (removeEntries closed it when
+            // the last item went); show that neighbour instead of the removed bitmap.
+            if (viewer.visibility == View.VISIBLE) showViewerEntry()
+        }
     }
 
     private fun showViewerEntry() {
