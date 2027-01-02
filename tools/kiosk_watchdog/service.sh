@@ -78,6 +78,9 @@ ensure_power_whitelist() {
     echo "$(date) power whitelist applied (id=$id)"
 }
 
+SETTINGS_FLAG=/sdcard/Android/data/com.vivo.camera2pd/files/sys_settings_open
+SETTINGS_GRACE=180
+
 ensure_cover() {
     # Keep the camera on top of the cover display: if display 1's top task is not
     # MainActivity (vivo pem killed the app, KernelSU's manager popped up on d1 after
@@ -90,6 +93,31 @@ ensure_cover() {
     case "$top" in
         *":$PKG "*|*":$PKG}"*) return 0 ;;
     esac
+    # The app writes epoch seconds into SETTINGS_FLAG right before starting Android
+    # Settings. Give Settings up to SETTINGS_GRACE seconds on the cover display;
+    # otherwise this 3s watchdog bounces the user straight back to the camera.
+    # Leaving Settings clears the flag on app resume; the timeout covers crashes.
+    if [ -f "$SETTINGS_FLAG" ]; then
+        ts=$("$BB" cat "$SETTINGS_FLAG" 2>/dev/null | "$BB" tr -d '[:space:]')
+        now=$(date +%s)
+        case "$ts" in
+            ''|*[!0-9]*) ts=0 ;;
+        esac
+        case "$top" in
+            *":com.android.settings"*)
+                # Settings' task affinity is com.android.settings.root, so match
+                # the prefix rather than an exact package-plus-space token.
+                if [ "$ts" -gt 0 ] && [ $((now - ts)) -lt "$SETTINGS_GRACE" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+        # Launch window: Settings may still be starting; don't steal focus in 5s.
+        if [ "$ts" -gt 0 ] && [ $((now - ts)) -lt 5 ]; then
+            return 0
+        fi
+        printf '0' > "$SETTINGS_FLAG" 2>/dev/null
+    fi
     am start --display 1 -n "$ACT" >/dev/null 2>&1
     echo "$(date) cover camera relaunched"
 }

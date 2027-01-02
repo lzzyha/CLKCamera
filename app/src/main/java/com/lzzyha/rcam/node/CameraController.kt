@@ -613,8 +613,12 @@ class CameraController(
     }.getOrDefault(-1)
 
     fun applySettings(updated: NodeSettings) = onCamera {
+        val jpegChanged = settings.photoQuality != updated.photoQuality
         settings = updated
         if (!isRecording && !isSaving) {
+            // JPEG quality is baked into ImageCapture at build time; reusing the old
+            // use case would silently ignore a photo-quality change until restart.
+            if (jpegChanged) imageCapture = null
             applyUhdLensPolicy()
             bindIdleInternal(force = true)
         }

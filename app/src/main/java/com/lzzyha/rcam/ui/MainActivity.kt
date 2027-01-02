@@ -77,7 +77,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private var paintedFlashMode: String = ""
-    private lateinit var tuneLabel: TextView
+    private lateinit var tuneGlyph: GlyphView
     // Clockwise rotation (0/90/180/270) applied to readable content (icons + labels) so
     // they stay upright while every control keeps its landscape position. See
     // OrientationMath.contentRotationFor().
@@ -291,6 +291,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (innerParked || ensureCoverDisplay("onResume")) return
+        // Returning from Android Settings: release the kiosk watchdog's grace window.
+        writeSettingsOpenFlag(false)
         // 从后台回来、服务被系统回收后，不用手点按钮，直接补起
         if (!NodeState.running.value && !NodeState.starting.value && hasPermission(Manifest.permission.CAMERA)) {
             CameraServerService.start(this)
@@ -567,7 +569,10 @@ class MainActivity : ComponentActivity() {
         }
         topBar.addView(torchButton, torchParams)
 
-        // Quick camera settings (resolution / fps / EIS / WB / grid / level / interval).
+        // Quick camera settings (photo/video quality / fps / EIS / WB / grid / level / interval).
+        // User request: replace the "调校" text with the Android-style system settings gear,
+        // same 36dp glass circle and 16.5dp glyph as the torch key.
+        tuneGlyph = GlyphView(this).apply { kind = GlyphView.Kind.GEAR; tint = Color.WHITE }
         val tuneButton = FrameLayout(this).apply {
             background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
             setOnClickListener {
@@ -577,14 +582,9 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             applyRipple(this)
         }
-        tuneLabel = text("调校", 10f, true, Gravity.CENTER).apply {
-            setTextColor(Color.WHITE)
-            includeFontPadding = false
-            setPadding(0, 0, 0, 0)
-        }
         tuneButton.addView(
-            tuneLabel,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            tuneGlyph,
+            FrameLayout.LayoutParams(dp(16.5f).toInt(), dp(16.5f).toInt(), Gravity.CENTER),
         )
         topBar.addView(tuneButton, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
             rightMargin = dp(3)
@@ -1063,7 +1063,7 @@ class MainActivity : ComponentActivity() {
         // instead of upside-down. Position and tap target never change.
         if (::ipView.isInitialized) ipView.rotation = if (deg == 180f) 180f else 0f
         if (::torchGlyph.isInitialized) torchGlyph.rotation = deg
-        if (::tuneLabel.isInitialized) tuneLabel.rotation = deg
+        if (::tuneGlyph.isInitialized) tuneGlyph.rotation = deg
         if (::batteryIcon.isInitialized) batteryIcon.rotation = deg
         if (::batteryText.isInitialized) batteryText.rotation = deg
         if (::shutterLabel.isInitialized) shutterLabel.rotation = deg
@@ -1563,10 +1563,21 @@ class MainActivity : ComponentActivity() {
             text("调校", 14f, true, Gravity.START),
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
+        // Quick shortcut to Android system settings, just left of 返回相机 (user request).
+        header.addView(
+            pill("系统设置") { openSystemSettings() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(UiToken.S2)
+            },
+        )
         header.addView(pill("返回相机") { toggleSettingsSheet() })
         settingsSheet.addView(header)
         settingsSheet.addView(space(UiToken.S2))
-        settingsSheet.addView(optionRow("画质", listOf("HD" to "720p", "FHD" to "1080p", "UHD" to "4K"), s.videoQuality) {
+        settingsSheet.addView(optionRow("拍照画质", listOf("85" to "标准", "92" to "高清", "100" to "最高"), s.photoQuality.toString()) {
+            service?.updateSettings(s.copy(photoQuality = it.toInt()))
+        })
+        settingsSheet.addView(space(UiToken.S2))
+        settingsSheet.addView(optionRow("录像画质", listOf("HD" to "720p", "FHD" to "1080p", "UHD" to "4K"), s.videoQuality) {
             service?.updateSettings(s.copy(videoQuality = it))
         })
         settingsSheet.addView(space(UiToken.S2))
@@ -1613,7 +1624,7 @@ class MainActivity : ComponentActivity() {
         })
         settingsSheet.addView(space(UiToken.S2))
         settingsSheet.addView(space(UiToken.S3))
-        settingsSheet.addView(text("点「返回相机」、面板外暗区或再按「调校」关闭", 11f, false, Gravity.CENTER).apply {
+        settingsSheet.addView(text("点「返回相机」、面板外暗区或再按齿轮关闭", 11f, false, Gravity.CENTER).apply {
             setTextColor(UiToken.TEXT_LO)
             setPadding(0, 0, 0, 0)
             maxLines = 1
@@ -1698,6 +1709,13 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(text(getString(R.string.app_name), 20f, true, Gravity.START), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        // System settings shortcut immediately left of 返回相机 (user request).
+        header.addView(
+            pill("系统设置") { openSystemSettings() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(UiToken.S2)
+            },
+        )
         header.addView(pill("返回相机") { showInfo(false) })
         box.addView(header)
         box.addView(text("${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}", 12f, false, Gravity.START))
@@ -1768,7 +1786,6 @@ class MainActivity : ComponentActivity() {
         })
         box.addView(settingsButton("允许开机自启（悬浮窗权限）") { requestOverlayPermission() })
         box.addView(settingsButton("允许后台常驻（忽略电池优化）") { requestBatteryExemption() })
-        box.addView(settingsButton("打开系统设置") { openSystemSettings() })
         box.addView(settingsButton("运动相机模式（开机直达取景器）") { requestKioskHome() })
         box.addView(settingsButton("退出运动相机模式（恢复系统桌面）") { exitKioskHome() })
         box.addView(space(10))
@@ -2481,14 +2498,27 @@ class MainActivity : ComponentActivity() {
      * Android 14+ 不允许后台启动相机前台服务，唯一对普通应用可用的豁免是
      * 「显示在其他应用上层」。给了它，开机后就能无人值守自动恢复。
      */
+    /** World-readable epoch timestamp for the root kiosk watchdog's Settings grace window. */
+    private fun writeSettingsOpenFlag(open: Boolean) {
+        runCatching {
+            val f = java.io.File(getExternalFilesDir(null), "sys_settings_open")
+            f.writeText(if (open) (System.currentTimeMillis() / 1000L).toString() else "0")
+            f.setReadable(true, false)
+        }
+    }
+
     /** Jump to the system Settings app on whichever display this activity lives on. */
     private fun openSystemSettings() {
+        writeSettingsOpenFlag(true)
         val intent = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val opts = android.app.ActivityOptions.makeBasic()
         @Suppress("DEPRECATION")
         opts.launchDisplayId = display?.displayId ?: 0
         runCatching { startActivity(intent, opts.toBundle()) }
-            .onFailure { runCatching { startActivity(intent) }.onFailure { toast("无法打开系统设置") } }
+            .onFailure { runCatching { startActivity(intent) }.onFailure {
+                writeSettingsOpenFlag(false)
+                toast("无法打开系统设置")
+            } }
     }
 
     /**

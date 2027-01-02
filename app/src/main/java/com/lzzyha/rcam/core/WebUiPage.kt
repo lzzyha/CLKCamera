@@ -111,7 +111,8 @@ input[type=range]{accent-color:#ffc857}
       <input id="ev" type="range" min="-2" max="2" step="0.5" value="0" style="flex:1">
       <button id="focusCancel" class="mini">解除对焦锁定</button>
     </div>
-    <div class="row small"><span>画质</span><span id="qBtns" class="pills"></span></div>
+    <div class="row small"><span>拍照画质</span><span id="pqBtns" class="pills"></span></div>
+    <div class="row small"><span>录像画质</span><span id="qBtns" class="pills"></span></div>
     <div class="row small"><span>录像帧率</span><span id="vfBtns" class="pills"></span></div>
     <div class="row small"><span>防抖</span><span id="stabBtns" class="pills"></span></div>
     <div class="row small"><span>白平衡</span><span id="wbBtns" class="pills"></span></div>
@@ -578,6 +579,7 @@ function renderTune(){
   if (!s || !c) return;
   renderZoom();
   syncEv(c);
+  chipGroup2('pqBtns', [{v: 85, t: '标准'}, {v: 92, t: '高清'}, {v: 100, t: '最高'}], s.photoQuality, function(v){ putSetting({photoQuality: v}); });
   chipGroup2('qBtns', [{v: 'HD', t: '720p'}, {v: 'FHD', t: '1080p'}, {v: 'UHD', t: '4K'}], s.videoQuality, function(v){ putSetting({videoQuality: v}); });
   chipGroup2('vfBtns', [{v: 30, t: '30fps'}, {v: 60, t: '60fps'}], s.videoFps, function(v){ putSetting({videoFps: v}); });
   chipGroup2('stabBtns', [{v: true, t: '开'}, {v: false, t: '关'}], s.stabilization, function(v){ putSetting({stabilization: v}); });
