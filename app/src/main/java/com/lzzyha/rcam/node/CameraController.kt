@@ -229,6 +229,10 @@ class CameraController(
     @Volatile
     private var captureKind: String = "photo"
 
+    /** Latest kind the UI asked for; the queued switch reads it so rapid taps coalesce. */
+    @Volatile
+    private var requestedKind: String = "photo"
+
     private fun wantsUhd(): Boolean = settings.videoQuality.uppercase() == "UHD"
 
     /** The 4K pin only applies when actual video recording is the selected mode. */
@@ -237,15 +241,34 @@ class CameraController(
     /**
      * UI mode changed ("photo" | "video"). Time-lapse reports "photo": its interval
      * shots are stills, so 0.6x keeps working there regardless of video quality.
+     *
+     * Fire-and-forget on purpose. Callers run on the main thread (mode strip tap,
+     * onResume, loop-state refresh), while a lens change rebinds through
+     * bindIdleInternal -> onMain, which needs the main thread to run bindToLifecycle.
+     * Waiting on the camera executor from main deadlocks both threads for 30 s and the
+     * ROM kills the app for ANR (measured 2027-01-02: 4K set, photo -> video,
+     * "MainActivity is not responding. Waited 5000ms for MotionEvent").
      */
-    fun setCaptureKind(kind: String) = onCamera {
-        val normalized = if (kind == "video") "video" else "photo"
-        if (captureKind == normalized) return@onCamera
-        captureKind = normalized
+    fun setCaptureKind(kind: String) {
+        requestedKind = if (kind == "video") "video" else "photo"
+        runCatching {
+            cameraExecutor.execute {
+                runCatching { applyCaptureKind(requestedKind) }.onFailure {
+                    lastError = it.message ?: "capture kind switch failed"
+                    errorSink(lastError)
+                }
+            }
+        }
+    }
+
+    /** Camera thread only: reconcile the session with the newest requested kind. */
+    private fun applyCaptureKind(target: String) {
+        if (captureKind == target) return
+        captureKind = target
         if (!isRecording && !isSaving) {
-            val changed = applyUhdLensPolicy()
+            val pinned = applyUhdLensPolicy()
             val widened = applyEverydayLensPolicy()
-            if (changed || widened) bindIdleInternal(force = true)
+            if (pinned || widened) bindIdleInternal(force = true)
         }
     }
 
@@ -840,13 +863,19 @@ class CameraController(
         if (isRecording) throw IllegalStateException("already recording")
         // A recording started from the web UI while the UI mode was photo/timelapse:
         // video needs the UHD lens, so apply the pin here (the rebind below picks up
-        // the new lensIndex before the Recorder is built).
+        // the new lensIndex before the Recorder is built). Switching lenses leaves the
+        // shared Preview bound to the old LifecycleCamera, so the bind below must be a
+        // full unbindAll + bind; an incremental bind would die with "Multiple
+        // LifecycleCameras with use cases are registered to the same LifecycleOwner".
         captureKind = "video"
-        applyUhdLensPolicy()
+        val pinChangedLens = applyUhdLensPolicy()
         val cameraProvider = openProvider()
         // Capability honesty: the ultra-wide logical lens (cam1) tops out at FHD in
         // CameraX's encoder-backed quality list; never pretend UHD was recorded.
-        val supported = camera?.cameraInfo?.let { QualitySelector.getSupportedQualities(it) } ?: emptyList()
+        // Read the list from the lens we are ABOUT to record on: `camera` can still be
+        // the old photo lens (cam1, FHD-only) when the pin just switched lenses, which
+        // would silently downgrade a 4K request to 1080p.
+        val supported = currentInfo()?.let { QualitySelector.getSupportedQualities(it) } ?: emptyList()
         var requested = qualityOf(settings.videoQuality)
         if (supported.isNotEmpty() && requested !in supported) {
             requested = when {
@@ -889,7 +918,7 @@ class CameraController(
             val uses = ArrayList<UseCase>()
             ensurePreview()?.let { uses.add(it) }
             uses.add(video)
-            bindLocked(cameraProvider, uses, force = false)
+            bindLocked(cameraProvider, uses, force = pinChangedLens)
         }
         remotePreviewLive = false
         videoCapture = video
@@ -913,33 +942,42 @@ class CameraController(
         val current = recording ?: throw IllegalStateException("not recording")
         isSaving = true
         val t0 = SystemClock.elapsedRealtime()
+        var stoppedAt = t0
+        var duration = 0L
+        var event: VideoRecordEvent.Finalize? = null
         try {
             current.stop()
             // Finalize may take a moment on slow storage, but the preview stays live
             // because the Preview use case is never unbound.
-            val event = finalizeLatch.get()?.let { latch ->
+            event = finalizeLatch.get()?.let { latch ->
                 latch.await(8, TimeUnit.SECONDS)
                 finalizeEvent
             }
-            val stoppedAt = SystemClock.elapsedRealtime()
-            val duration = stoppedAt - recordingStartedAt
+            stoppedAt = SystemClock.elapsedRealtime()
+            duration = stoppedAt - recordingStartedAt
+        } finally {
             isRecording = false
             recording = null
             videoCapture = null
             remotePreviewLive = true
             finalizeLatch.set(null)
-            bindIdleInternal(force = false, fromStop = true)
-            android.util.Log.i(
-                "RCam-Camera",
-                "record stop: stop()=${stoppedAt - t0}ms, rebind=${SystemClock.elapsedRealtime() - stoppedAt}ms",
-            )
-            if (event != null && event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_NONE) {
-                throw IllegalStateException("recording finalize error ${event.error}")
-            }
-            duration
-        } finally {
             isSaving = false
         }
+        // Back to the kind the UI actually sits in: a clip started from the web while the
+        // UI was in photo mode must not leave the session pinned to the 4K main lens,
+        // which would silently remove 0.6x until the next resume.
+        captureKind = requestedKind
+        val pinned = applyUhdLensPolicy()
+        val widened = applyEverydayLensPolicy()
+        bindIdleInternal(force = pinned || widened, fromStop = true)
+        android.util.Log.i(
+            "RCam-Camera",
+            "record stop: stop()=${stoppedAt - t0}ms, rebind=${SystemClock.elapsedRealtime() - stoppedAt}ms",
+        )
+        if (event != null && event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_NONE) {
+            throw IllegalStateException("recording finalize error ${event.error}")
+        }
+        duration
     }
 
     private fun openProvider(): ProcessCameraProvider {
