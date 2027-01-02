@@ -648,11 +648,13 @@ class CameraController(
                 "flashMode=${flashMode.key}, fireFlash=$fireFlash (avgY=${ambientAvgY.toInt()}, iso=$ambientIso)",
         )
         if (fireFlash) {
-            // "F" tells the root watcher to drive the LED at full 500/500, not TORCH's
-            // 200/500 steady level. Give it one 50 ms poll before opening the shutter so
-            // the burst is already lit when the frame is exposed.
+            // "F" tells the root watcher to drive the system flashlight nodes at full
+            // scale (torch_1/2/3 = 65/65, switch_2 = 1) plus the auxiliary nodes, not
+            // TORCH's steady 20/65. Writing 8 sysfs nodes costs a few hundred ms per
+            // watcher tick, so hold the flag before opening the shutter and again after
+            // it to guarantee at least two full-power ticks are actually emitted.
             writeTorchFlag("F")
-            Thread.sleep(90)
+            Thread.sleep(250)
         }
         try {
             val options = ImageCapture.OutputFileOptions.Builder(target).build()
@@ -681,10 +683,10 @@ class CameraController(
         } finally {
             // TORCH is never affected: shouldFlashOnCapture(TORCH) is false, so fireFlash
             // is false there and the steady flag stays at "1". For ON/AUTO hold the full-
-            // power burst another 450 ms after the shutter so it is actually visible to
-            // the eye (a ~0.1 s / 40% pulse was reported as "no light at all").
+            // power burst another 900 ms after the shutter so it is clearly visible even
+            // with the multi-node sysfs watcher (a ~0.1 s pulse was reported as no light).
             if (fireFlash) {
-                Thread.sleep(450)
+                Thread.sleep(900)
                 writeTorchFlag("0")
             }
         }
