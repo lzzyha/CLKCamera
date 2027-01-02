@@ -85,9 +85,13 @@ class CameraServerService : LifecycleService() {
 
     fun hasFlash(): Boolean = runCatching { backend?.cameraState()?.hasFlash() == true }.getOrDefault(false)
 
-    fun setTorch(on: Boolean): Boolean = runCatching { backend?.cameraState()?.setTorch(on) == true }.getOrDefault(false)
+    fun flashMode(): String = runCatching {
+        backend?.cameraState()?.flashMode()?.key ?: "OFF"
+    }.getOrDefault("OFF")
 
-    fun isTorchOn(): Boolean = runCatching { backend?.cameraState()?.isTorchOn() == true }.getOrDefault(false)
+    fun nextFlashMode(): String = runCatching {
+        backend?.cameraState()?.nextFlashMode()?.key ?: "OFF"
+    }.getOrDefault("OFF")
 
     fun lastMedia(): MediaEntry? = runCatching { backend?.listMedia(0, 1)?.second?.firstOrNull() }.getOrNull()
 

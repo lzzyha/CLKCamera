@@ -173,8 +173,12 @@ class CameraController(
     @Volatile
     private var lensIndex: Int = 0
 
+    /** Latest stride-sampled luma (0..255) and ISO from the analysis stream, for AUTO flash. */
     @Volatile
-    private var torchOn: Boolean = false
+    private var ambientAvgY: Double = -1.0
+
+    @Volatile
+    private var ambientIso: Int = 0
 
     /** System clock of the last bind, used to give a fresh lens time to deliver light before judging it. */
     @Volatile
@@ -186,6 +190,17 @@ class CameraController(
 
     /** Last lens that actually produced light, so the next launch opens straight onto it. */
     private val prefs = context.getSharedPreferences("rcam", Context.MODE_PRIVATE)
+
+    /** Four-state flash selection, persisted across restarts; drives the root LED watcher flag. */
+    @Volatile
+    private var flashMode: FlashMode =
+        FlashMode.from(runCatching { prefs.getString(KEY_FLASH_MODE, "OFF") }.getOrDefault("OFF"))
+
+    init {
+        // A leftover "1" in torch_on from a previous session would keep the LED on while the
+        // UI says OFF; re-sync the flag from the persisted mode on every start.
+        writeTorchFlag(FlashMode.continuousTorch(flashMode))
+    }
 
     /**
      * 4K policy (user decision 2027-01-01): UHD recording runs on the main logical lens
@@ -357,28 +372,39 @@ class CameraController(
 
     fun hasFlash(): Boolean = runCatching { camera?.cameraInfo?.hasFlashUnit() == true }.getOrDefault(false)
 
-    fun setTorch(on: Boolean): Boolean {
-        torchOn = on
-        val ok = runCatching { camera?.cameraControl?.enableTorch(on) }.isSuccess
-        if (!ok) torchOn = false
-        // The vivo HAL refuses to hold FLASH_MODE_TORCH in the camera session: it lights
-        // for one frame and the next repeating request resets flashMode to 0 (verified in
-        // Camera3-Device logs). CameraManager.setTorchMode also fails (camera in use).
+    fun flashMode(): FlashMode = flashMode
+
+    /** Cycles OFF -> TORCH -> ON -> AUTO -> OFF. */
+    fun nextFlashMode(): FlashMode = setFlashMode(flashMode.next())
+
+    fun setFlashMode(mode: FlashMode): FlashMode {
+        flashMode = mode
+        runCatching { prefs.edit().putString(KEY_FLASH_MODE, mode.key).apply() }
+        val steady = FlashMode.continuousTorch(mode)
+        // Continuous TORCH holds the flag high; ON/AUTO keep it low until a still fires.
         // The superxflip_cover module's torch-watch.sh drives the LED directly via sysfs
-        // and watches this flag; re-write it in bindLocked too so a rebind cannot lose it.
-        writeTorchFlag(on)
-        return ok
+        // because the vivo HAL resets FLASH_MODE_TORCH ~20-90 ms after each repeating request.
+        writeTorchFlag(steady)
+        cameraExecutor.execute {
+            runCatching { camera?.cameraControl?.enableTorch(steady) }
+        }
+        android.util.Log.i("RCam-Camera", "flashMode -> ${mode.key}")
+        return mode
     }
 
-    /** Signal file read by the root watcher; lives in the app's own external files dir. */
-    private fun writeTorchFlag(on: Boolean) {
+    fun isTorchOn(): Boolean = FlashMode.continuousTorch(flashMode)
+
+    /**
+     * Signal file read by the root watcher; lives in the app's own external files dir.
+     * Shared by continuous TORCH (flag held at "1") and capture flash (pulsed to "1"
+     * across [capturePhotoOnce], then released to "0" in its finally block).
+     */
+    internal fun writeTorchFlag(on: Boolean) {
         runCatching {
             java.io.File(context.getExternalFilesDir(null), "torch_on")
                 .writeText(if (on) "1" else "0")
         }
     }
-
-    fun isTorchOn(): Boolean = torchOn
 
     fun lensCount(): Int = runCatching { provider?.availableCameraInfos?.size ?: 0 }.getOrDefault(0)
 
@@ -616,30 +642,47 @@ class CameraController(
         // Orientation may have changed since the use case was bound (and the display may
         // be rotation-locked), so read the sensor right before the shot.
         capture.targetRotation = captureRotation()
-        android.util.Log.i("RCam-Camera", "photo targetRotation=${capture.targetRotation}, sensor=${orientation.sensorDegrees}")
-        val options = ImageCapture.OutputFileOptions.Builder(target).build()
-        val latch = CountDownLatch(1)
-        var failure: String? = null
-        capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                latch.countDown()
-            }
+        val fireFlash = FlashMode.shouldFlashOnCapture(flashMode, ambientAvgY, ambientIso)
+        android.util.Log.i(
+            "RCam-Camera",
+            "photo targetRotation=${capture.targetRotation}, sensor=${orientation.sensorDegrees}, " +
+                "flashMode=${flashMode.key}, fireFlash=$fireFlash (avgY=${ambientAvgY.toInt()}, iso=$ambientIso)",
+        )
+        if (fireFlash) {
+            // The root watcher polls torch_on every 50 ms; give it one full poll before the
+            // shutter opens so the LED is already at 200/500 when the frame is exposed.
+            writeTorchFlag(true)
+            Thread.sleep(90)
+        }
+        try {
+            val options = ImageCapture.OutputFileOptions.Builder(target).build()
+            val latch = CountDownLatch(1)
+            var failure: String? = null
+            capture.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    latch.countDown()
+                }
 
-            override fun onError(exception: ImageCaptureException) {
-                failure = exception.message ?: "capture error ${exception.imageCaptureError}"
-                latch.countDown()
+                override fun onError(exception: ImageCaptureException) {
+                    failure = exception.message ?: "capture error ${exception.imageCaptureError}"
+                    latch.countDown()
+                }
+            })
+            if (!latch.await(20, TimeUnit.SECONDS)) throw IllegalStateException("photo capture timed out")
+            failure?.let {
+                target.delete()
+                throw IllegalStateException(it)
             }
-        })
-        if (!latch.await(20, TimeUnit.SECONDS)) throw IllegalStateException("photo capture timed out")
-        failure?.let {
-            target.delete()
-            throw IllegalStateException(it)
+            if (!target.exists() || target.length() == 0L) {
+                target.delete()
+                throw IllegalStateException("photo capture produced no data")
+            }
+            unmirrorPhoto(target, activeLensMirrored())
+        } finally {
+            // TORCH is never affected: shouldFlashOnCapture(TORCH) is false, so fireFlash
+            // is false there and the steady flag stays at "1".
+            if (fireFlash) writeTorchFlag(false)
         }
-        if (!target.exists() || target.length() == 0L) {
-            target.delete()
-            throw IllegalStateException("photo capture produced no data")
-        }
-        unmirrorPhoto(target, activeLensMirrored())
     }
 
     /**
@@ -953,9 +996,9 @@ class CameraController(
             if (kotlin.math.abs(effectiveZoom - 1f) > 0.01f) {
                 runCatching { camera?.cameraControl?.setZoomRatio(effectiveZoom) }
             }
-            // A fresh Camera object also drops the torch while the torchOn flag stays true,
+            // A fresh Camera object also drops the torch while the TORCH flag stays true,
             // leaving the UI amber and the LED dark. Re-apply it on every new Camera.
-            if (torchOn) {
+            if (isTorchOn()) {
                 runCatching { camera?.cameraControl?.enableTorch(true) }
                 writeTorchFlag(true)
             }
@@ -996,7 +1039,7 @@ class CameraController(
             // next repeating request resets flashMode to 0 (seen in Camera3-Device logs).
             builder.setCaptureRequestOption(
                 android.hardware.camera2.CaptureRequest.FLASH_MODE,
-                if (torchOn) android.hardware.camera2.CameraMetadata.FLASH_MODE_TORCH
+                if (isTorchOn()) android.hardware.camera2.CameraMetadata.FLASH_MODE_TORCH
                 else android.hardware.camera2.CameraMetadata.FLASH_MODE_OFF,
             )
             control.setCaptureRequestOptions(builder.build())
@@ -1108,6 +1151,7 @@ class CameraController(
                 i += 257
             }
             val avgY = if (samples > 0) (sum.toDouble() / samples) else -1.0
+            ambientAvgY = avgY
             val info = image.imageInfo
             // CameraX 1.3.4 hides the TotalCaptureResult behind an internal bridge; it can
             // legitimately be null for synthetic frames, so every read stays optional.
@@ -1115,6 +1159,9 @@ class CameraController(
                 androidx.camera.core.impl.CameraCaptureResults
                     .retrieveCameraCaptureResult(info)?.captureResult
             }.getOrNull()
+            ambientIso = runCatching {
+                result?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)
+            }.getOrNull() ?: 0
             val zoomResult = runCatching {
                 result?.get(android.hardware.camera2.CaptureResult.CONTROL_ZOOM_RATIO)
             }.getOrNull()
@@ -1274,6 +1321,9 @@ class CameraController(
 
         /** Preference key holding the camera id that last produced a real picture. */
         private const val KEY_GOOD_LENS = "goodLens"
+
+        /** Preference key holding the persisted [FlashMode.key]. */
+        private const val KEY_FLASH_MODE = "flashMode"
 
         /** Vendor result keys sampled per analysis frame for the SAT probe. */
         private val DEBUG_RESULT_KEYS = listOf(

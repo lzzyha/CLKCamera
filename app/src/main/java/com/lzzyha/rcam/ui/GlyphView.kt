@@ -73,6 +73,15 @@ class GlyphView(context: Context) : View(context) {
             }
         }
 
+    /** Flash key variant (OFF / TORCH / ON / AUTO); adds a corner mark to Kind.FLASH. */
+    var flashMode: String = "OFF"
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
     var tint: Int = Color.WHITE
         set(value) {
             if (field != value) {
@@ -123,7 +132,7 @@ class GlyphView(context: Context) : View(context) {
                 arcWithHead(canvas, cx, cy, r * 0.74f, 20f, 108f)
             }
 
-            Kind.FLASH -> drawBolt(canvas, cx, cy, r)
+            Kind.FLASH -> drawBolt(canvas, cx, cy, r, flashMode)
 
             Kind.REMOTE -> drawRemote(canvas, cx, cy, r)
 
@@ -254,16 +263,56 @@ class GlyphView(context: Context) : View(context) {
         canvas.drawPath(path, solid)
     }
 
-    private fun drawBolt(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+    /**
+     * Flash bolt with a state mark in the lower-right corner so all four modes read at a
+     * glance on the 16.5dp key: OFF = struck-through outline, TORCH = steady rays,
+     * ON = four-point burst (fires on capture), AUTO = "A".
+     */
+    private fun drawBolt(canvas: Canvas, cx: Float, cy: Float, r: Float, mode: String) {
+        val bcx = cx - r * 0.12f
+        val bcy = cy - r * 0.12f
+        val br = r * 0.78f
         path.reset()
-        path.moveTo(cx + r * 0.14f, cy - r * 0.92f)
-        path.lineTo(cx - r * 0.52f, cy + r * 0.10f)
-        path.lineTo(cx - r * 0.04f, cy + r * 0.10f)
-        path.lineTo(cx - r * 0.16f, cy + r * 0.92f)
-        path.lineTo(cx + r * 0.52f, cy - r * 0.16f)
-        path.lineTo(cx + r * 0.04f, cy - r * 0.16f)
+        path.moveTo(bcx + br * 0.14f, bcy - br * 0.92f)
+        path.lineTo(bcx - br * 0.52f, bcy + br * 0.10f)
+        path.lineTo(bcx - br * 0.04f, bcy + br * 0.10f)
+        path.lineTo(bcx - br * 0.16f, bcy + br * 0.92f)
+        path.lineTo(bcx + br * 0.52f, bcy - br * 0.16f)
+        path.lineTo(bcx + br * 0.04f, bcy - br * 0.16f)
         path.close()
+        if (mode == "OFF") {
+            ring.color = tint
+            ring.strokeWidth = r * 0.15f
+            canvas.drawPath(path, ring)
+            canvas.drawLine(cx - r * 0.72f, cy + r * 0.72f, cx + r * 0.72f, cy - r * 0.72f, ring)
+            return
+        }
         canvas.drawPath(path, solid)
+        when (mode) {
+            "TORCH" -> {
+                ring.strokeWidth = r * 0.13f
+                canvas.drawLine(cx + r * 0.24f, cy - r * 0.90f, cx + r * 0.32f, cy - r * 1.04f, ring)
+                canvas.drawLine(cx + r * 0.54f, cy - r * 0.68f, cx + r * 0.76f, cy - r * 0.82f, ring)
+                canvas.drawLine(cx + r * 0.70f, cy - r * 0.38f, cx + r * 0.96f, cy - r * 0.42f, ring)
+            }
+            "ON" -> {
+                val sx = cx + r * 0.66f
+                val sy = cy + r * 0.62f
+                val arm = r * 0.34f
+                ring.strokeWidth = r * 0.16f
+                canvas.drawLine(sx - arm, sy, sx + arm, sy, ring)
+                canvas.drawLine(sx, sy - arm, sx, sy + arm, ring)
+            }
+            "AUTO" -> {
+                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = tint
+                    textSize = r * 0.78f
+                    textAlign = Paint.Align.CENTER
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                }
+                canvas.drawText("A", cx + r * 0.62f, cy + r * 0.90f, textPaint)
+            }
+        }
     }
 
     /** Three finder squares plus a data block: reads as "open the remote page / QR". */

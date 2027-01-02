@@ -31,6 +31,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.lzzyha.rcam.R
 import com.lzzyha.rcam.core.WebPresence
+import com.lzzyha.rcam.node.FlashMode
 import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.OrientationMath
 import com.lzzyha.rcam.node.Prefs
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity() {
     private var shutterCaptionHide: Runnable? = null
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
+    private var paintedFlashMode: String = ""
     private lateinit var tuneLabel: TextView
     // Clockwise rotation (0/90/180/270) applied to readable content (icons + labels) so
     // they stay upright while every control keeps its landscape position. See
@@ -546,7 +548,7 @@ class MainActivity : ComponentActivity() {
         torchGlyph = GlyphView(this).apply { kind = GlyphView.Kind.FLASH; tint = Color.WHITE }
         torchButton = FrameLayout(this).apply {
             background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
-            setOnClickListener { toggleTorch() }
+            setOnClickListener { cycleFlashMode() }
             applyRipple(this)
             isClickable = true
         }
@@ -1982,6 +1984,7 @@ class MainActivity : ComponentActivity() {
         serviceSwitch.isEnabled = !NodeState.starting.value
         hotspotSwitch.isChecked = NodeState.hotspotOn.value
         torchButton.visibility = if (CameraServerService.current?.hasFlash() == true) View.VISIBLE else View.GONE
+        paintFlashButton(CameraServerService.current?.flashMode() ?: "OFF")
         renderRecording()
 
         setQr(qrPair, NodeState.qr.value, lastPairPayload) { lastPairPayload = it }
@@ -2188,14 +2191,43 @@ class MainActivity : ComponentActivity() {
     }
 
 
-    private fun toggleTorch() {
+    /** Cycles the four flash states in place: OFF -> TORCH -> ON -> AUTO -> OFF. */
+    private fun cycleFlashMode() {
         val service = CameraServerService.current ?: return
-        val next = !service.isTorchOn()
-        val ok = service.setTorch(next)
-        val on = ok && next
-        torchGlyph.tint = if (on) UiToken.ACCENT else Color.WHITE
-        torchButton.background = ovalBg(if (on) 0x33FFC857 else UiToken.GLASS, 1, UiToken.HAIRLINE)
-        if (!ok && next) toast("这台设备没有闪光灯")
+        if (!service.hasFlash()) {
+            toast("这台设备没有闪光灯")
+            return
+        }
+        val mode = FlashMode.from(service.nextFlashMode())
+        paintFlashButton(mode.key)
+        toast("闪光灯：${mode.label}")
+        uiTrace("flashMode -> ${mode.key}")
+    }
+
+    /** Repaints only the flash key's glyph mark and tint; its position/size/hitbox never change. */
+    private fun paintFlashButton(modeKey: String) {
+        if (!::torchGlyph.isInitialized || modeKey == paintedFlashMode) return
+        paintedFlashMode = modeKey
+        val mode = FlashMode.from(modeKey)
+        torchGlyph.flashMode = mode.key
+        when (mode) {
+            FlashMode.OFF -> {
+                torchGlyph.tint = Color.WHITE
+                torchButton.background = ovalBg(UiToken.GLASS, 1, UiToken.HAIRLINE)
+            }
+            FlashMode.TORCH -> {
+                torchGlyph.tint = UiToken.ACCENT
+                torchButton.background = ovalBg(0x33FFC857, 1, UiToken.HAIRLINE)
+            }
+            FlashMode.ON -> {
+                torchGlyph.tint = UiToken.ACCENT
+                torchButton.background = ovalBg(0x1EFFC857, 1, UiToken.HAIRLINE)
+            }
+            FlashMode.AUTO -> {
+                torchGlyph.tint = Color.WHITE
+                torchButton.background = ovalBg(0x1EFFC857, 1, UiToken.ACCENT)
+            }
+        }
     }
 
     /**

@@ -5,6 +5,8 @@
 # CameraManager.setTorchMode fails with "camera in use" / "insufficient resources".
 # The app writes 1/0 to its own external files dir; this root watcher mirrors that
 # onto the sysfs LED nodes, re-asserting while ON so HAL resets cannot steal it.
+# Four flash modes share this one flag: TORCH holds it at 1, while ON/AUTO pulse it
+# to 1 only across a still capture (hence the 50 ms poll, fast enough to catch a shot).
 MODDIR=/data/adb/modules/superxflip_cover
 FLAG=/sdcard/Android/data/com.vivo.camera2pd/files/torch_on
 T=/sys/class/leds/led:torch_0/brightness
@@ -23,5 +25,5 @@ while true; do
         echo 0 > "$S" 2>/dev/null
     fi
     last=$v
-    sleep 0.25
+    sleep 0.05
 done
