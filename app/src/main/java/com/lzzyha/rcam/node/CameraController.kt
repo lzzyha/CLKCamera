@@ -141,6 +141,7 @@ class CameraController(
 
     @Volatile
     private var lastFrameAt = 0L
+    private var lastAnalysisRotation = -1
 
     /** Frames delivered to the remote sink; used to verify a stream is really flowing. */
     @Volatile
@@ -589,6 +590,61 @@ class CameraController(
             target.delete()
             throw IllegalStateException("photo capture produced no data")
         }
+        unmirrorPhoto(target)
+    }
+
+    /**
+     * Undoes the cover camera's mirrored output on a saved still.
+     *
+     * The HAL streams mirrored frames to every use case (preview, MJPEG, stills, video),
+     * so an untouched JPEG of a labelled bottle reads backwards. Decode, apply the EXIF
+     * orientation, flip horizontally in display space and re-encode (orientation becomes
+     * 1 because the pixels are now upright). On any failure the original file is left
+     * untouched — mirrored, but never lost.
+     */
+    private fun unmirrorPhoto(target: File) {
+        val orientation = runCatching {
+            android.media.ExifInterface(target.absolutePath).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val src = runCatching { BitmapFactory.decodeFile(target.absolutePath) }.getOrNull() ?: return
+        try {
+            val matrix = Matrix()
+            when (orientation) {
+                android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            }
+            // Undo the HAL mirroring in display space, after the EXIF rotation.
+            matrix.postScale(-1f, 1f)
+            val fixed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+            try {
+                val tmp = File(target.parentFile, target.name + ".flip")
+                runCatching {
+                    java.io.FileOutputStream(tmp).use { out ->
+                        fixed.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                    }
+                    if (tmp.length() > 0 && tmp.renameTo(target)) return
+                }
+                tmp.delete()
+            } finally {
+                if (fixed !== src) fixed.recycle()
+            }
+        } finally {
+            src.recycle()
+        }
     }
 
     fun startRecording(target: File) = onCamera {
@@ -934,7 +990,16 @@ class CameraController(
             val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
             val raw = ByteArrayOutputStream(96 * 1024)
             yuv.compressToJpeg(Rect(0, 0, image.width, image.height), PREVIEW_QUALITY, raw)
-            val frame = transform(raw.toByteArray(), image.imageInfo.rotationDegrees, settings.previewWidth)
+            val rotDeg = image.imageInfo.rotationDegrees
+            if (rotDeg != lastAnalysisRotation) {
+                lastAnalysisRotation = rotDeg
+                android.util.Log.i("RCam-Camera", "analysis rotationDegrees=$rotDeg buffer=${image.width}x${image.height}")
+            }
+            // ImageAnalysis reports the rotation for the default target rotation (0), while
+            // on this cover the upright frame needs the same target rotation the stills
+            // use (captureRotation() = 2 / 180°), i.e. a half turn more than CameraX
+            // assumes. Verified: with 90 alone the MJPEG preview came out 180° upside down.
+            val frame = transform(raw.toByteArray(), (rotDeg + 180) % 360, settings.previewWidth)
             frameSink(frame)
             analyzedFrames++
         } catch (t: Throwable) {
@@ -1035,22 +1100,22 @@ class CameraController(
 
     private fun transform(jpeg: ByteArray, rotationDegrees: Int, maxWidth: Int): ByteArray {
         val src = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
-        val rotated: Bitmap = if (rotationDegrees % 360 != 0) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-        } else {
-            src
+        // The cover camera streams mirrored frames for every use case: rotate to upright,
+        // then flip back horizontally (same HAL mirror as the stills).
+        val matrix = Matrix().apply {
+            postRotate(rotationDegrees.toFloat())
+            postScale(-1f, 1f)
         }
+        val rotated: Bitmap = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
         val scaled: Bitmap = if (rotated.width > maxWidth) {
             val ratio = maxWidth.toFloat() / rotated.width
             Bitmap.createScaledBitmap(rotated, maxWidth, (rotated.height * ratio).toInt().coerceAtLeast(1), true)
         } else {
             rotated
         }
-        if (rotated === src && scaled === rotated) return jpeg
         val out = ByteArrayOutputStream(96 * 1024)
         scaled.compress(Bitmap.CompressFormat.JPEG, PREVIEW_QUALITY, out)
-        if (scaled !== src) scaled.recycle()
+        if (scaled !== rotated) scaled.recycle()
         if (rotated !== src) rotated.recycle()
         src.recycle()
         return out.toByteArray()

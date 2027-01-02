@@ -1,6 +1,5 @@
 package com.lzzyha.rcam.ui
 
-import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -9,7 +8,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
@@ -22,8 +20,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
-import androidx.activity.result.IntentSenderRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.lzzyha.rcam.core.MediaEntry
 import com.lzzyha.rcam.node.TrashItem
@@ -45,8 +41,9 @@ import kotlin.math.roundToInt
  *    media permission is off);
  *  - tap a cell → full-screen viewer, swipe left/right for prev/next, 返回 (or the
  *    back gesture) closes it;
- *  - 选择 → multi-select, 全选, 删除 (two-step confirm); items we do not own in
- *    MediaStore go through the system delete-consent dialog;
+ *  - 选择 → multi-select, 全选, 删除 (two-step confirm, then a live-progress batch that
+ *    copies into the recycle bin; rows that refuse to go are reported, never a system
+ *    consent dialog — that dialog cannot be tapped on the flipped cover panel);
  *  - long-press a cell → jump straight into select mode with that item checked.
  *
  * Lives inside MainActivity's rotated root, so every coordinate/text follows the same
@@ -56,40 +53,13 @@ internal class GalleryPanel(
     private val activity: ComponentActivity,
     private val notice: (String) -> Unit,
 ) {
-    /** Result of the system delete-consent dialog (only for MediaStore rows we do not own). */
-    private val deleteConsentLauncher = activity.registerForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult(),
-    ) { result ->
-        val targets = pendingConsent
-        pendingConsent = emptyList()
-        if (targets.isEmpty()) return@registerForActivityResult
-        val service = CameraServerService.current
-        if (result.resultCode == Activity.RESULT_OK) {
-            activity.lifecycleScope.launch {
-                withContext(Dispatchers.IO) {
-                    for ((_, item) in targets) runCatching { service?.trashCommit(item) }
-                }
-                removeEntries(targets.map { it.first.id }.toSet())
-                notice("已移入回收站 ${targets.size} 项")
-            }
-        } else {
-            // Declined: drop the waiting copies, the originals are still there.
-            activity.lifecycleScope.launch {
-                withContext(Dispatchers.IO) {
-                    for ((_, item) in targets) runCatching { service?.trashAbort(item) }
-                }
-                notice("未删除")
-            }
-        }
-    }
-    private var pendingConsent: List<Pair<MediaEntry, TrashItem>> = emptyList()
-
     // ---------------------------------------------------------------- state
 
     private var entries = ArrayList<MediaEntry>()
     private var selected = LinkedHashSet<String>()
     private var selectMode = false
     private var confirmDelete = false
+    private var deleting = false
     private var loaded = false
     private var loadJob: Job? = null
     private var loadGeneration = 0
@@ -365,6 +335,7 @@ internal class GalleryPanel(
 
     fun open() {
         if (isOpen()) return
+        deleting = false
         confirmDelete = false
         selectMode = false
         selected.clear()
@@ -398,6 +369,9 @@ internal class GalleryPanel(
 
     /** Back button / edge gesture. Returns true when the gallery consumed it. */
     fun handleBack(): Boolean {
+        // Swallow back while a delete batch is copying: letting the panel close mid-batch
+        // would leave the user with no idea whether it finished.
+        if (deleting) return true
         if (viewer.visibility == View.VISIBLE) {
             closeViewer()
             return true
@@ -462,6 +436,7 @@ internal class GalleryPanel(
 
     private fun renderHeader() {
         titleView.text = when {
+            deleting -> "正在移入回收站…"
             selectMode -> "已选 ${selected.size} 项"
             loaded -> "图库 · ${entries.size} 张"
             else -> "图库"
@@ -472,8 +447,9 @@ internal class GalleryPanel(
             actionsBox.addView(actionButton(if (all) "取消全选" else "全选", NEUTRAL_BG, Color.WHITE) {
                 toggleSelectAll()
             }, actionLp())
-            val canDelete = selected.isNotEmpty()
+            val canDelete = selected.isNotEmpty() && !deleting
             val deleteLabel = when {
+                deleting -> "删除中…"
                 !canDelete -> "删除"
                 confirmDelete -> "确认删除 ${selected.size}"
                 else -> "删除 ${selected.size}"
@@ -687,7 +663,7 @@ internal class GalleryPanel(
     }
 
     private fun exitSelectMode() {
-        if (!selectMode) return
+        if (!selectMode || deleting) return
         selectMode = false
         selected.clear()
         confirmDelete = false
@@ -697,6 +673,7 @@ internal class GalleryPanel(
     }
 
     private fun toggleSelect(entry: MediaEntry) {
+        if (deleting) return
         if (!selected.remove(entry.id)) selected.add(entry.id)
         renderHeader()
         refreshSelectionViews()
@@ -704,6 +681,7 @@ internal class GalleryPanel(
     }
 
     private fun toggleSelectAll() {
+        if (deleting) return
         val all = entries.isNotEmpty() && selected.size >= entries.size
         selected.clear()
         if (!all) for (e in entries) selected.add(e.id)
@@ -712,7 +690,7 @@ internal class GalleryPanel(
     }
 
     private fun onDeleteTap() {
-        if (selected.isEmpty()) return
+        if (deleting || selected.isEmpty()) return
         if (!confirmDelete) {
             confirmDelete = true
             renderHeader()
@@ -726,74 +704,70 @@ internal class GalleryPanel(
         deleteSelected()
     }
 
+    /**
+     * Moves the selection into the recycle bin.
+     *
+     * A select-all batch can be hundreds of files and gigabytes of 4K clips, so the
+     * copy/remove loop runs on IO with a live progress title and a [deleting] latch:
+     * taps on 删除/全选/取消/返回 are ignored while it runs, otherwise the same batch
+     * would be queued twice and land in the bin twice.
+     *
+     * No system delete-consent dialog here: on the flipped cover panel that dialog
+     * cannot be tapped at all, so a row we cannot remove is reported as failed instead.
+     */
     private fun deleteSelected() {
         val targets = entries.filter { it.id in selected }
-        if (targets.isEmpty()) return
+        if (targets.isEmpty() || deleting) return
         val service = CameraServerService.current
         if (service == null) {
             notice("相机服务未运行")
             return
         }
+        deleting = true
+        root.removeCallbacks(confirmReset)
+        renderHeader()
         activity.lifecycleScope.launch {
-            val (done, consent, failed) = withContext(Dispatchers.IO) {
-                val done = ArrayList<MediaEntry>()
-                val consent = ArrayList<Pair<MediaEntry, TrashItem>>()
-                val failed = ArrayList<MediaEntry>()
-                for (entry in targets) {
-                    // 1) Copy into the recycle bin first. Nothing is removed unless the copy is safe.
-                    val item = runCatching { service.trashPrepare(entry) }.getOrNull()
-                    if (item == null) {
-                        failed.add(entry)
-                        continue
-                    }
-                    // 2) Then remove the original. Rows owned by another app need the system
-                    //    consent dialog, so their copies stay pending until it answers.
-                    val removed = runCatching { service.deleteForTrash(entry) }.getOrDefault(false)
-                    if (removed) {
-                        runCatching { service.trashCommit(item) }
-                        done.add(entry)
-                    } else {
-                        consent.add(entry to item)
-                    }
-                }
-                Triple(done, consent, failed)
-            }
-            if (done.isNotEmpty()) {
-                removeEntries(done.map { it.id }.toSet())
-                notice("已移入回收站 ${done.size} 项")
-            }
-            if (consent.isNotEmpty()) {
-                // MediaStore rows created by another app need the system delete-consent dialog.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val uris = consent.mapNotNull { runCatching { service.deleteRequestUri(it.first) }.getOrNull() }
-                    val request = if (uris.isEmpty()) null else runCatching {
-                        MediaStore.createDeleteRequest(activity.contentResolver, uris)
-                    }.onFailure {
-                        android.util.Log.w("rcam-gallery", "createDeleteRequest failed", it)
-                    }.getOrNull()
-                    if (request != null) {
-                        pendingConsent = consent
-                        runCatching {
-                            deleteConsentLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-                        }.onFailure {
-                            pendingConsent = emptyList()
-                            abortPrepared(service, consent)
-                            notice("没有权限删除这 ${consent.size} 项")
+            var done: List<MediaEntry> = emptyList()
+            val failed = ArrayList<MediaEntry>()
+            try {
+                done = withContext(Dispatchers.IO) {
+                    val done = ArrayList<MediaEntry>()
+                    val total = targets.size
+                    for ((index, entry) in targets.withIndex()) {
+                        // 1) Copy into the recycle bin first. Nothing is removed unless the copy is safe.
+                        val item = runCatching { service.trashPrepare(entry) }.getOrNull()
+                        if (item == null) {
+                            failed.add(entry)
+                        } else if (runCatching { service.deleteForTrash(entry) }.getOrDefault(false)) {
+                            // 2) The original is gone: promote the copy into the bin index.
+                            runCatching { service.trashCommit(item) }
+                            done.add(entry)
+                        } else {
+                            // The original refused to go (foreign row without MANAGE_MEDIA):
+                            // drop the pending copy and leave the file alone.
+                            runCatching { service.trashAbort(item) }
+                            failed.add(entry)
                         }
-                        return@launch
+                        val progress = index + 1
+                        if (progress == total || progress % 2 == 0) {
+                            activity.runOnUiThread {
+                                if (deleting) titleView.text = "正在移入回收站 $progress/$total"
+                            }
+                        }
                     }
+                    done
                 }
-                abortPrepared(service, consent)
-                notice("没有权限删除这 ${consent.size} 项")
-            } else if (failed.isNotEmpty()) {
-                notice("有 ${failed.size} 项无法移入回收站")
+                if (done.isNotEmpty()) removeEntries(done.map { it.id }.toSet())
+                when {
+                    done.isEmpty() && failed.isEmpty() -> {}
+                    failed.isEmpty() -> notice("已移入回收站 ${done.size} 项")
+                    done.isEmpty() -> notice("有 ${failed.size} 项无法删除")
+                    else -> notice("已移入回收站 ${done.size} 项，${failed.size} 项无法删除")
+                }
+            } finally {
+                deleting = false
+                if (selectMode && selected.isEmpty()) exitSelectMode() else renderHeader()
             }
-        }
-    }
-
-    private suspend fun abortPrepared(service: CameraServerService, items: List<Pair<MediaEntry, TrashItem>>) {
-        withContext(Dispatchers.IO) {
-            for ((_, item) in items) runCatching { service.trashAbort(item) }
         }
     }
 

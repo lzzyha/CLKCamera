@@ -1867,28 +1867,37 @@ class MainActivity : ComponentActivity() {
             // CameraX turns the sensor buffer so the viewfinder is upright in *logical*
             // display coordinates. But the physical cover panel is mounted flipped 180°
             // (that is why the UI tree carries root.rotation = 180f), and PreviewView is a
-            // child of that tree too — so the preview alone comes out upside-down and
-            // mirrored to the viewer. Counter-turn the PreviewView by 180° so it follows
-            // the same compensation as the rest of the UI. Verified 2027-01-02 by
-            // correlating a cover screenshot against a saved still (0.98 matched at 180°).
+            // child of that tree too — so the preview alone comes out upside-down.
+            // On top of that the cover camera HAL streams mirrored frames (2027-01-02: a
+            // still of a labelled bottle reads backwards), so the view must also flip
+            // horizontally: rotation 180 + scaleX = -1 composes to a screen-space
+            // horizontal flip (R180 ∘ Sx). Verified against a saved still: the label text
+            // reads the right way round and the correlation peaks at (0°, non-mirrored).
             if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
-                lp.height != FrameLayout.LayoutParams.MATCH_PARENT || previewView.rotation != 180f
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT ||
+                previewView.rotation != 180f || previewView.scaleX != -1f || previewView.scaleY != 1f
             ) {
                 lp.width = FrameLayout.LayoutParams.MATCH_PARENT
                 lp.height = FrameLayout.LayoutParams.MATCH_PARENT
                 previewView.layoutParams = lp
                 previewView.rotation = 180f
+                previewView.scaleX = -1f
+                previewView.scaleY = 1f
             }
             return
         }
+        // Quarter turn: the same HAL mirroring is undone with a vertical flip after -90°.
         if (lp.width == height && lp.height == width &&
-            lp.gravity == Gravity.CENTER && previewView.rotation == -90f
+            lp.gravity == Gravity.CENTER && previewView.rotation == -90f &&
+            previewView.scaleX == 1f && previewView.scaleY == -1f
         ) return
         lp.width = height
         lp.height = width
         lp.gravity = Gravity.CENTER
         previewView.layoutParams = lp
         previewView.rotation = -90f
+        previewView.scaleX = 1f
+        previewView.scaleY = -1f
     }
 
     private fun attachPreview() {
