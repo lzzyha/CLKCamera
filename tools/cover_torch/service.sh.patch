@@ -1,0 +1,28 @@
+--- a/service.sh
++++ b/service.sh
+@@ -71,8 +71,14 @@
+     sleep 1
+     "$BB" setsid "$BB" sh "$MODDIR/rotate-watch.sh" </dev/null >/dev/null 2>&1 &
+ }
++start_torch_watcher() {
++    "$BB" pkill -f "$MODDIR/torch-watch.sh" 2>/dev/null
++    sleep 0.3
++    "$BB" setsid "$BB" sh "$MODDIR/torch-watch.sh" </dev/null >/dev/null 2>&1 &
++}
+ touch "$MODDIR/rotate-watch.enabled"
+ start_rotate_watcher
++start_torch_watcher
+ while [ ! -f "$MODDIR/disable" ]; do
+     sleep 60
+     refresh_apps
+@@ -80,6 +86,10 @@
+     if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+         start_rotate_watcher
+     fi
++    tpid=$(cat "$MODDIR/torch-watch.pid" 2>/dev/null)
++    if [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; then
++        start_torch_watcher
++    fi
+ done
+ wm user-rotation -d 1 lock 3
+ "$BB" pkill -f "$MODDIR/rotate-watch.sh" 2>/dev/null
