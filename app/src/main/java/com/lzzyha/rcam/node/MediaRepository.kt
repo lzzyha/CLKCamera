@@ -56,6 +56,16 @@ class MediaRepository(rootDir: File) {
 
     fun file(id: String): File? = resolve(id)
 
+    /**
+     * Where a trashed capture should be written back (same name checks as [resolve],
+     * but does not require the file to exist yet).
+     */
+    fun restoreTarget(id: String): File? {
+        if (!SAFE_ID.matches(id) || id.startsWith(".") || id.contains("..")) return null
+        val file = File(root, id)
+        return if (file.canonicalPath.startsWith(root.canonicalPath + File.separator)) file else null
+    }
+
     fun thumb(id: String): File? {
         val file = resolve(id) ?: return null
         val target = File(thumbDir, "${file.name}.jpg")

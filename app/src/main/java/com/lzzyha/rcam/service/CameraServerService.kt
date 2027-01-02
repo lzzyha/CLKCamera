@@ -27,6 +27,7 @@ import com.lzzyha.rcam.node.NetworkUtils
 import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.NsdAdvertiser
 import com.lzzyha.rcam.node.Prefs
+import com.lzzyha.rcam.node.TrashItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -116,6 +117,38 @@ class CameraServerService : LifecycleService() {
 
     fun deleteMedia(entry: MediaEntry): Boolean =
         runCatching { backend?.deleteMedia(entry.id) ?: false }.getOrDefault(false)
+
+    /** Collection-scoped uri for the system delete-consent dialog (see GalleryRepository). */
+    fun deleteRequestUri(entry: MediaEntry): android.net.Uri? =
+        com.lzzyha.rcam.node.GalleryRepository.deleteRequestUri(entry)
+
+    // ---- recycle bin for the in-app gallery ----
+
+    fun deleteForTrash(entry: MediaEntry): Boolean =
+        runCatching { backend?.deleteForTrash(entry.id) ?: false }.getOrDefault(false)
+
+    /** Copies [entry] into the bin (pending); returns null when the bytes cannot be read. */
+    fun trashPrepare(entry: MediaEntry): TrashItem? =
+        runCatching { backend?.trashPrepare(entry) }.getOrNull()
+
+    fun trashCommit(item: TrashItem) { runCatching { backend?.trashCommit(item) } }
+
+    fun trashAbort(item: TrashItem) { runCatching { backend?.trashAbort(item) } }
+
+    fun listTrash(): List<TrashItem> =
+        runCatching { backend?.listTrash() }.getOrNull() ?: emptyList()
+
+    fun trashThumb(item: TrashItem): File? =
+        runCatching { backend?.trashThumb(item) }.getOrNull()
+
+    fun restoreTrash(item: TrashItem): Boolean =
+        runCatching { backend?.restoreTrash(item) == true }.getOrDefault(false)
+
+    fun restoreAllTrash(): Pair<Int, Int> =
+        runCatching { backend?.restoreAllTrash() }.getOrNull() ?: (0 to 0)
+
+    fun emptyTrash(): Int =
+        runCatching { backend?.emptyTrash() }.getOrNull() ?: 0
 
     fun lensCount(): Int = runCatching { backend?.cameraState()?.lensCount() ?: 0 }.getOrDefault(0)
 

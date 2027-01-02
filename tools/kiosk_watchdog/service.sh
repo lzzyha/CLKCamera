@@ -56,6 +56,11 @@ ensure_power_whitelist() {
     cmd deviceidle whitelist +df.root >/dev/null 2>&1
     cmd appops set "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1
     cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1
+    # Gallery delete can also remove screenshots/photos taken by other apps: the stock
+    # delete-consent dialog cannot be operated on the flipped cover display, so grant
+    # MANAGE_MEDIA (needs the permission declared in the manifest; plain "appops set"
+    # is silently ignored by this ROM).
+    pm grant "$PKG" android.permission.MANAGE_MEDIA >/dev/null 2>&1
     # vivo pem kills a background app (AMS reason "WithOutCancelNoti") once the screen
     # has been off for a few minutes, unless its ABE "highpower" row is user-allowed.
     # Allowed rows look like: userKill=0, isUserChoice=1, buttonStatus=1 (same as df.root).

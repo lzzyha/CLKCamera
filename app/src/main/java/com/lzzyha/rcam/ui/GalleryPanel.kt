@@ -26,6 +26,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.lzzyha.rcam.core.MediaEntry
+import com.lzzyha.rcam.node.TrashItem
 import com.lzzyha.rcam.service.CameraServerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,14 +63,26 @@ internal class GalleryPanel(
         val targets = pendingConsent
         pendingConsent = emptyList()
         if (targets.isEmpty()) return@registerForActivityResult
+        val service = CameraServerService.current
         if (result.resultCode == Activity.RESULT_OK) {
-            removeEntries(targets.map { it.id }.toSet())
-            notice("已删除 ${targets.size} 项")
+            activity.lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    for ((_, item) in targets) runCatching { service?.trashCommit(item) }
+                }
+                removeEntries(targets.map { it.first.id }.toSet())
+                notice("已移入回收站 ${targets.size} 项")
+            }
         } else {
-            notice("未删除")
+            // Declined: drop the waiting copies, the originals are still there.
+            activity.lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    for ((_, item) in targets) runCatching { service?.trashAbort(item) }
+                }
+                notice("未删除")
+            }
         }
     }
-    private var pendingConsent: List<MediaEntry> = emptyList()
+    private var pendingConsent: List<Pair<MediaEntry, TrashItem>> = emptyList()
 
     // ---------------------------------------------------------------- state
 
@@ -95,6 +108,16 @@ internal class GalleryPanel(
     private var viewerGeneration = 0
     private var downX = 0f
     private var downY = 0f
+
+    // recycle bin
+    private var trashItems = ArrayList<TrashItem>()
+    private var trashOpen = false
+    private var trashBuiltRows = 0
+    private var trashLoadGeneration = 0
+    private var confirmClear = false
+    private var trashBusy = false
+    private var trashDirty = false
+    private val trashCells = ArrayList<TrashCell>()
 
     private val thumbPool = Executors.newFixedThreadPool(3) { r ->
         Thread(r, "rcam-gallery-thumb").apply { isDaemon = true }
@@ -128,10 +151,23 @@ internal class GalleryPanel(
     private val viewerCaption: TextView
     private val viewerBack: TextView
 
+    private val trashRoot: FrameLayout
+    private val trashTitle: TextView
+    private val trashActions: LinearLayout
+    private val trashScroll: ScrollView
+    private val trashRowsBox: LinearLayout
+    private val trashEmpty: TextView
+
     private val confirmReset = Runnable {
         if (confirmDelete) {
             confirmDelete = false
             renderHeader()
+        }
+    }
+    private val confirmClearReset = Runnable {
+        if (confirmClear) {
+            confirmClear = false
+            renderTrashHeader()
         }
     }
 
@@ -258,6 +294,68 @@ internal class GalleryPanel(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
         ))
 
+        // ---- recycle bin (full-screen slice over the grid) ----
+        trashTitle = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 14f))
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        trashActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val trashHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(sidePad, 0, sidePad, 0)
+            addView(trashTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(trashActions, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        trashRowsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(sidePad, d(4), sidePad, d(10))
+        }
+        trashScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            addView(trashRowsBox, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            setOnScrollChangeListener { _, _, _, _, _ -> ensureTrashVisibleRows() }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> ensureTrashVisibleRows() }
+        }
+        trashEmpty = TextView(activity).apply {
+            text = "回收站是空的"
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 13f))
+            setTextColor(UiToken.TEXT_LO)
+            visibility = View.GONE
+        }
+        trashRoot = FrameLayout(activity).apply {
+            setBackgroundColor(BG)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { }
+            addView(trashHeader, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, headerH, Gravity.TOP,
+            ).apply { topMargin = d(4) })
+            addView(trashScroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            ).apply { topMargin = headerH + d(4) })
+            addView(trashEmpty, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+            ))
+        }
+        root.addView(trashRoot, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+
         renderHeader()
     }
 
@@ -272,6 +370,8 @@ internal class GalleryPanel(
         selected.clear()
         viewer.visibility = View.GONE
         viewerIndex = -1
+        trashOpen = false
+        trashRoot.visibility = View.GONE
         root.visibility = View.VISIBLE
         // A fresh open always starts at the newest item; mid-session rebuilds (after a
         // delete) are the only ones that keep the scroll position.
@@ -284,6 +384,13 @@ internal class GalleryPanel(
         if (!isOpen()) return
         loadJob?.cancel()
         loadGeneration++
+        trashLoadGeneration++
+        if (trashOpen) {
+            trashOpen = false
+            confirmClear = false
+            root.removeCallbacks(confirmClearReset)
+            trashRoot.visibility = View.GONE
+        }
         if (viewer.visibility == View.VISIBLE) closeViewer()
         root.removeCallbacks(confirmReset)
         root.visibility = View.GONE
@@ -293,6 +400,10 @@ internal class GalleryPanel(
     fun handleBack(): Boolean {
         if (viewer.visibility == View.VISIBLE) {
             closeViewer()
+            return true
+        }
+        if (trashOpen) {
+            closeTrash()
             return true
         }
         if (!isOpen()) return false
@@ -374,6 +485,7 @@ internal class GalleryPanel(
             ) { onDeleteTap() }, actionLp())
             actionsBox.addView(actionButton("取消", NEUTRAL_BG, Color.WHITE) { exitSelectMode() }, actionLp())
         } else {
+            actionsBox.addView(actionButton("回收站", NEUTRAL_BG, Color.WHITE) { openTrash() }, actionLp())
             actionsBox.addView(actionButton("选择", UiToken.ACCENT, UiToken.ON_ACCENT) {
                 enterSelectMode(null)
             }, actionLp())
@@ -610,6 +722,7 @@ internal class GalleryPanel(
         }
         root.removeCallbacks(confirmReset)
         confirmDelete = false
+        renderHeader()
         deleteSelected()
     }
 
@@ -622,38 +735,65 @@ internal class GalleryPanel(
             return
         }
         activity.lifecycleScope.launch {
-            val (ok, failed) = withContext(Dispatchers.IO) {
+            val (done, consent, failed) = withContext(Dispatchers.IO) {
                 val done = ArrayList<MediaEntry>()
-                val denied = ArrayList<MediaEntry>()
+                val consent = ArrayList<Pair<MediaEntry, TrashItem>>()
+                val failed = ArrayList<MediaEntry>()
                 for (entry in targets) {
-                    val removed = runCatching { service.deleteMedia(entry) }.getOrDefault(false)
-                    if (removed) done.add(entry) else denied.add(entry)
-                }
-                done to denied
-            }
-            if (ok.isNotEmpty()) {
-                removeEntries(ok.map { it.id }.toSet())
-                notice("已删除 ${ok.size} 项")
-            }
-            if (failed.isEmpty()) return@launch
-            // MediaStore rows created by another app need the system consent dialog.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val uris = failed.mapNotNull { runCatching { service.mediaUri(it) }.getOrNull() }
-                val request = if (uris.isEmpty()) null else runCatching {
-                    MediaStore.createDeleteRequest(activity.contentResolver, uris)
-                }.getOrNull()
-                if (request != null) {
-                    pendingConsent = failed
-                    runCatching {
-                        deleteConsentLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-                    }.onFailure {
-                        pendingConsent = emptyList()
-                        notice("无法删除 ${failed.size} 项")
+                    // 1) Copy into the recycle bin first. Nothing is removed unless the copy is safe.
+                    val item = runCatching { service.trashPrepare(entry) }.getOrNull()
+                    if (item == null) {
+                        failed.add(entry)
+                        continue
                     }
-                    return@launch
+                    // 2) Then remove the original. Rows owned by another app need the system
+                    //    consent dialog, so their copies stay pending until it answers.
+                    val removed = runCatching { service.deleteForTrash(entry) }.getOrDefault(false)
+                    if (removed) {
+                        runCatching { service.trashCommit(item) }
+                        done.add(entry)
+                    } else {
+                        consent.add(entry to item)
+                    }
                 }
+                Triple(done, consent, failed)
             }
-            notice("没有权限删除这 ${failed.size} 项")
+            if (done.isNotEmpty()) {
+                removeEntries(done.map { it.id }.toSet())
+                notice("已移入回收站 ${done.size} 项")
+            }
+            if (consent.isNotEmpty()) {
+                // MediaStore rows created by another app need the system delete-consent dialog.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val uris = consent.mapNotNull { runCatching { service.deleteRequestUri(it.first) }.getOrNull() }
+                    val request = if (uris.isEmpty()) null else runCatching {
+                        MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                    }.onFailure {
+                        android.util.Log.w("rcam-gallery", "createDeleteRequest failed", it)
+                    }.getOrNull()
+                    if (request != null) {
+                        pendingConsent = consent
+                        runCatching {
+                            deleteConsentLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                        }.onFailure {
+                            pendingConsent = emptyList()
+                            abortPrepared(service, consent)
+                            notice("没有权限删除这 ${consent.size} 项")
+                        }
+                        return@launch
+                    }
+                }
+                abortPrepared(service, consent)
+                notice("没有权限删除这 ${consent.size} 项")
+            } else if (failed.isNotEmpty()) {
+                notice("有 ${failed.size} 项无法移入回收站")
+            }
+        }
+    }
+
+    private suspend fun abortPrepared(service: CameraServerService, items: List<Pair<MediaEntry, TrashItem>>) {
+        withContext(Dispatchers.IO) {
+            for ((_, item) in items) runCatching { service.trashAbort(item) }
         }
     }
 
@@ -816,6 +956,274 @@ internal class GalleryPanel(
                 }
             }
         }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------- recycle bin
+
+    private fun openTrash() {
+        if (trashOpen) return
+        confirmClear = false
+        trashOpen = true
+        trashItems = ArrayList()
+        trashBuiltRows = 0
+        trashCells.clear()
+        trashRowsBox.removeAllViews()
+        trashRoot.visibility = View.VISIBLE
+        trashScroll.scrollTo(0, 0)
+        trashEmpty.visibility = View.GONE
+        renderTrashHeader()
+        loadTrash()
+    }
+
+    private fun closeTrash() {
+        if (!trashOpen) return
+        root.removeCallbacks(confirmClearReset)
+        confirmClear = false
+        trashLoadGeneration++
+        trashOpen = false
+        trashRoot.visibility = View.GONE
+        if (trashDirty) {
+            trashDirty = false
+            refresh()
+        }
+    }
+
+    private fun loadTrash() {
+        val generation = ++trashLoadGeneration
+        val service = CameraServerService.current
+        activity.lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) { service?.listTrash() ?: emptyList() }
+            if (!trashOpen || generation != trashLoadGeneration) return@launch
+            trashItems = ArrayList(list)
+            rebuildTrashGrid()
+            renderTrashHeader()
+        }
+    }
+
+    private fun renderTrashHeader() {
+        trashTitle.text = "回收站 · ${trashItems.size} 项"
+        trashActions.removeAllViews()
+        if (trashItems.isNotEmpty()) {
+            trashActions.addView(actionButton("恢复全部", NEUTRAL_BG, Color.WHITE) { restoreAll() }, actionLp())
+            trashActions.addView(actionButton(
+                if (confirmClear) "确认清空" else "清空",
+                if (confirmClear) UiToken.REC_SOLID else NEUTRAL_BG,
+                Color.WHITE,
+            ) { onClearTap() }, actionLp())
+        }
+        trashActions.addView(actionButton("返回", NEUTRAL_BG, Color.WHITE) { closeTrash() }, actionLp())
+    }
+
+    private fun rebuildTrashGrid() {
+        trashRowsBox.removeAllViews()
+        trashCells.clear()
+        trashBuiltRows = 0
+        if (trashItems.isEmpty()) {
+            trashEmpty.visibility = View.VISIBLE
+            return
+        }
+        trashEmpty.visibility = View.GONE
+        val width = panelWidth()
+        cellPx = ((width - sidePad * 2 - gapPx * (columns - 1)) / columns).coerceAtLeast(64)
+        rowStep = cellPx + gapPx
+        ensureTrashVisibleRows()
+    }
+
+    private fun ensureTrashVisibleRows() {
+        if (trashItems.isEmpty() || cellPx <= 0) return
+        val step = rowStep.coerceAtLeast(1)
+        val first = trashScroll.scrollY / step
+        val visible = (trashScroll.height.takeIf { it > 0 } ?: step) / step + 2
+        ensureTrashRows(first + visible + 1)
+    }
+
+    private fun ensureTrashRows(wantRows: Int) {
+        val totalRows = (trashItems.size + columns - 1) / columns
+        val want = wantRows.coerceAtMost(totalRows)
+        while (trashBuiltRows < want) {
+            val rowIndex = trashBuiltRows
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            for (c in 0 until columns) {
+                val index = rowIndex * columns + c
+                val lp = LinearLayout.LayoutParams(cellPx, cellPx)
+                if (c < columns - 1) lp.rightMargin = gapPx
+                if (index < trashItems.size) {
+                    val cell = makeTrashCell(trashItems[index])
+                    trashCells.add(cell)
+                    row.addView(cell.frame, lp)
+                    loadTrashThumb(cell)
+                } else {
+                    row.addView(View(activity), lp)
+                }
+            }
+            val rlp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { if (rowIndex > 0) topMargin = gapPx }
+            trashRowsBox.addView(row, rlp)
+            trashBuiltRows++
+        }
+    }
+
+    private class TrashCell(
+        val frame: FrameLayout,
+        val image: ImageView,
+        val item: TrashItem,
+    )
+
+    private fun makeTrashCell(item: TrashItem): TrashCell {
+        val frame = FrameLayout(activity).apply {
+            background = rounded(CELL_BG, d(8))
+            clipToOutline = true
+            isClickable = true
+            isFocusable = true
+        }
+        val image = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        frame.addView(image, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        val restore = actionButton("恢复", UiToken.ACCENT, UiToken.ON_ACCENT) { restoreOne(item) }
+        frame.addView(restore, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply { bottomMargin = d(6) })
+        // Tapping anywhere on the cell also restores; restoring is non-destructive
+        // (the item can be deleted again), so a generous hit area beats a tiny pill.
+        frame.setOnClickListener { restoreOne(item) }
+        return TrashCell(frame, image, item)
+    }
+
+    private fun loadTrashThumb(cell: TrashCell) {
+        val key = "t:" + cell.item.id
+        val hit = thumbCache.get(key)
+        if (hit != null) {
+            cell.image.setImageBitmap(hit)
+            return
+        }
+        cell.image.tag = key
+        cell.image.setImageDrawable(null)
+        thumbPool.execute {
+            val bitmap = runCatching {
+                val file = CameraServerService.current?.trashThumb(cell.item)
+                if (file != null && file.exists()) decodeThumb(file) else null
+            }.getOrNull() ?: return@execute
+            thumbCache.put(key, bitmap)
+            activity.runOnUiThread {
+                if (cell.image.tag == key) cell.image.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    private fun restoreOne(item: TrashItem) {
+        if (trashBusy) return
+        val service = CameraServerService.current
+        if (service == null) {
+            notice("相机服务未运行")
+            return
+        }
+        trashBusy = true
+        activity.lifecycleScope.launch {
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching { service.restoreTrash(item) }.getOrDefault(false)
+                }
+                if (!trashOpen) {
+                    if (ok) trashDirty = true
+                    return@launch
+                }
+                if (ok) {
+                    dropTrashItems(setOf(item.id))
+                    notice("已恢复 ${item.name}")
+                } else {
+                    notice("恢复失败")
+                }
+            } finally {
+                trashBusy = false
+            }
+        }
+    }
+
+    private fun restoreAll() {
+        if (trashBusy || trashItems.isEmpty()) return
+        val service = CameraServerService.current
+        if (service == null) {
+            notice("相机服务未运行")
+            return
+        }
+        trashBusy = true
+        val snapshot = trashItems.toList()
+        activity.lifecycleScope.launch {
+            try {
+                val (ok, failed) = withContext(Dispatchers.IO) {
+                    var good = 0
+                    var bad = 0
+                    for (it in snapshot) {
+                        if (runCatching { service.restoreTrash(it) }.getOrDefault(false)) good++ else bad++
+                    }
+                    good to bad
+                }
+                if (ok > 0) trashDirty = true
+                val remaining = withContext(Dispatchers.IO) { runCatching { service.listTrash() }.getOrDefault(emptyList()) }
+                if (!trashOpen) return@launch
+                trashItems = ArrayList(remaining)
+                for (it in snapshot) thumbCache.remove("t:" + it.id)
+                rebuildTrashGrid()
+                renderTrashHeader()
+                notice(if (failed == 0) "已恢复 $ok 项" else "已恢复 $ok 项，$failed 项失败")
+            } finally {
+                trashBusy = false
+            }
+        }
+    }
+
+    private fun onClearTap() {
+        if (trashBusy || trashItems.isEmpty()) return
+        if (!confirmClear) {
+            confirmClear = true
+            renderTrashHeader()
+            root.removeCallbacks(confirmClearReset)
+            root.postDelayed(confirmClearReset, 3000)
+            return
+        }
+        root.removeCallbacks(confirmClearReset)
+        confirmClear = false
+        val service = CameraServerService.current
+        if (service == null) {
+            notice("相机服务未运行")
+            renderTrashHeader()
+            return
+        }
+        trashBusy = true
+        val snapshot = trashItems.toList()
+        activity.lifecycleScope.launch {
+            try {
+                val n = withContext(Dispatchers.IO) {
+                    runCatching { service.emptyTrash() }.getOrDefault(0)
+                }
+                for (it in snapshot) thumbCache.remove("t:" + it.id)
+                if (!trashOpen) return@launch
+                trashItems = ArrayList()
+                rebuildTrashGrid()
+                renderTrashHeader()
+                notice("回收站已清空 $n 项")
+            } finally {
+                trashBusy = false
+            }
+        }
+    }
+
+    private fun dropTrashItems(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        trashItems.removeAll { it.id in ids }
+        for (id in ids) thumbCache.remove("t:$id")
+        rebuildTrashGrid()
+        renderTrashHeader()
+        trashDirty = true
     }
 
     // ---------------------------------------------------------------- helpers

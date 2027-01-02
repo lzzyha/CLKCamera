@@ -189,6 +189,9 @@ class CameraNodeBackend(
 
     private val gallery = GalleryRepository(context, media.thumbDir())
 
+    /** In-app recycle bin: deleted items land here first and can be restored. */
+    private val trash = TrashRepository(File(context.filesDir, "trash"))
+
     override fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> =
         if (gallery.available()) gallery.list(offset, limit) else media.list(offset, limit)
 
@@ -229,6 +232,107 @@ class CameraNodeBackend(
         // Keep the system gallery in sync: drop the copy we published for this capture.
         if (removed) runCatching { GalleryPublisher.remove(context, id) }
         return removed
+    }
+
+    /**
+     * Removal used by the on-device gallery (into the recycle bin). Same as [deleteMedia]
+     * for our own captures, but it also deletes MediaStore rows created by other apps
+     * when the MANAGE_MEDIA app-op has been granted — the kiosk watchdog sets it, because
+     * the stock delete-consent dialog cannot be operated on the flipped cover panel.
+     * Without the app-op MediaProvider refuses and the caller falls back to that dialog.
+     */
+    fun deleteForTrash(id: String): Boolean {
+        if (!id.startsWith(GalleryRepository.PREFIX)) return deleteMedia(id)
+        if (gallery.ownedByUs(id)) return deleteMedia(id)
+        return gallery.delete(id)
+    }
+
+    // ---------------------------------------------------------------- recycle bin
+
+    /**
+     * Step 1 of a trashed delete: copy the item's bytes into the recycle bin without
+     * touching the original yet. The copy stays pending (".part") until [trashCommit];
+     * call [trashAbort] if the original could not be removed.
+     */
+    fun trashPrepare(entry: MediaEntry): TrashItem? {
+        val system = entry.id.startsWith(GalleryRepository.PREFIX)
+        val source = if (system) gallery.openStream(entry.id) else media.file(entry.id)?.inputStream()
+        // For system rows remember where the file lived so a restore can put it back.
+        val relativePath = if (system) gallery.relativePath(entry.id).orEmpty() else ""
+        val privateName = when {
+            system -> if (gallery.ownedByUs(entry.id) && media.file(entry.name) != null) entry.name else null
+            else -> entry.id
+        }
+        return trash.prepare(entry, source, relativePath, privateName)
+    }
+
+    fun trashCommit(item: TrashItem): Boolean = trash.commit(item)
+
+    fun trashAbort(item: TrashItem) {
+        trash.abort(item)
+    }
+
+    fun listTrash(): List<TrashItem> = trash.list()
+
+    fun trashThumb(item: TrashItem): File? = trash.thumb(item)
+
+    /** Puts a trashed item back; only drops the bin entry once the restore succeeded. */
+    fun restoreTrash(item: TrashItem): Boolean {
+        val file = trash.fileOf(item)
+        if (file == null) {
+            trash.remove(item)
+            return false
+        }
+        val restored = if (item.privateName != null) {
+            restorePrivateCapture(item, file)
+        } else {
+            restoreSystemItem(item, file)
+        }
+        if (restored) trash.remove(item)
+        return restored
+    }
+
+    fun restoreAllTrash(): Pair<Int, Int> {
+        var ok = 0
+        var failed = 0
+        for (item in trash.list()) {
+            if (runCatching { restoreTrash(item) }.getOrDefault(false)) ok++ else failed++
+        }
+        return ok to failed
+    }
+
+    fun emptyTrash(): Int = trash.clear()
+
+    /** Our own capture: write the private copy back, then republish it to the gallery. */
+    private fun restorePrivateCapture(item: TrashItem, file: File): Boolean {
+        val name = item.privateName ?: return false
+        val target = media.restoreTarget(name) ?: return false
+        val copied = runCatching {
+            file.inputStream().use { i -> target.outputStream().use { o -> i.copyTo(o, 1 shl 16) } }
+        }.isSuccess && target.length() > 0
+        if (!copied) {
+            runCatching { target.delete() }
+            return false
+        }
+        media.refresh()
+        // The system-gallery copy is best effort: the private file is the source of truth.
+        runCatching { GalleryPublisher.publish(context, target) }
+        return true
+    }
+
+    /** Someone else's MediaStore item: insert it again where it used to live. */
+    private fun restoreSystemItem(item: TrashItem, file: File): Boolean {
+        val isVideo = item.type == "video"
+        val mime = item.mime.ifBlank { if (isVideo) "video/mp4" else "image/jpeg" }
+        val original = item.relativePath.trim().takeIf { it.isNotEmpty() }?.trimEnd('/')?.plus("/")
+        val destinations = listOfNotNull(original, GalleryPublisher.albumRelativePath(isVideo))
+        for (dir in destinations) {
+            val uri = runCatching {
+                GalleryPublisher.publishInto(context, file, item.name, dir, mime, isVideo)
+            }.getOrNull()
+            if (uri != null) return true
+        }
+        return false
     }
 
     override fun settings(): NodeSettings = settingsCache

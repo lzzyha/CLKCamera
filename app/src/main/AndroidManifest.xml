@@ -19,6 +19,12 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Deleting screenshots/photos taken by other apps from the on-device gallery. Special
+         access granted by the kiosk watchdog (app-op); the stock consent dialog cannot be
+         operated on the flipped cover display. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_MEDIA"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />

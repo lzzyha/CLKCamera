@@ -16,20 +16,48 @@ object GalleryPublisher {
 
     private const val ALBUM = "CLK相机"
 
+    /** Folder inside the shared storage where our captures live, e.g. "Pictures/CLK相机/". */
+    fun albumRelativePath(isVideo: Boolean): String =
+        (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/" + ALBUM + "/"
+
     /** Copies [file] into MediaStore and returns its content uri (null on failure). */
     fun publish(context: Context, file: File): Uri? {
         if (!file.exists() || file.length() == 0L) return null
         val isVideo = file.extension.equals("mp4", ignoreCase = true)
+        return publishInto(
+            context = context,
+            file = file,
+            displayName = file.name,
+            relativePath = albumRelativePath(isVideo),
+            mime = if (isVideo) "video/mp4" else "image/jpeg",
+            isVideo = isVideo,
+        )
+    }
+
+    /**
+     * Copies [file] into MediaStore under an explicit folder/name. Used to put an item
+     * back where it came from when restoring from the in-app recycle bin.
+     */
+    fun publishInto(
+        context: Context,
+        file: File,
+        displayName: String,
+        relativePath: String,
+        mime: String,
+        isVideo: Boolean,
+    ): Uri? {
+        if (!file.exists() || file.length() == 0L) return null
         val collection = if (isVideo) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
-        val relativePath = (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/" + ALBUM
+        val dir = relativePath.trim().trimEnd('/')
+        if (dir.isEmpty()) return null
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, if (isVideo) "video/mp4" else "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime.ifBlank { if (isVideo) "video/mp4" else "image/jpeg" })
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$dir/")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val resolver = context.contentResolver

@@ -36,6 +36,21 @@ class GalleryRepository(private val context: Context, private val thumbDir: File
             val raw = id.removePrefix(PREFIX).toLongOrNull() ?: return null
             return ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), raw)
         }
+
+        /**
+         * Collection-scoped uri (images/ or video/) — MediaStore.createDeleteRequest
+         * rejects the generic Files uri, so the delete-consent dialog needs this one.
+         */
+        fun deleteRequestUri(entry: MediaEntry): Uri? {
+            if (!entry.id.startsWith(PREFIX)) return null
+            val raw = entry.id.removePrefix(PREFIX).toLongOrNull() ?: return null
+            val collection = if (entry.type == "video") {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+            return ContentUris.withAppendedId(collection, raw)
+        }
     }
 
     private val collection: Uri = MediaStore.Files.getContentUri("external")
@@ -115,6 +130,19 @@ class GalleryRepository(private val context: Context, private val thumbDir: File
                 null, null, null,
             )?.use { c -> c.moveToFirst() && c.getString(0) == context.packageName } ?: false
         }.getOrDefault(false)
+    }
+
+    /** Original folder of the MediaStore row (e.g. "DCIM/Camera/"), needed to restore from trash. */
+    fun relativePath(id: String): String? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val raw = rawId(id) ?: return null
+        return runCatching {
+            context.contentResolver.query(
+                ContentUris.withAppendedId(collection, raw),
+                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+                null, null, null,
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
     }
 
     fun delete(id: String): Boolean {
