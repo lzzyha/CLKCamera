@@ -159,6 +159,12 @@ interface NodeBackend {
     fun currentZoom(): Float = 1f
     fun setZoom(ratio: Float): Boolean = false
 
+    /**
+     * UI capture mode: "photo" or "video". Only video needs the 4K lens pin, so
+     * photo/time-lapse keep the ultra-wide 0.6x step even when videoQuality == UHD.
+     */
+    fun setCaptureKind(kind: String) {}
+
     /** Tap-to-focus at normalized preview coordinates (0..1); [lock] holds AE/AF. */
     fun focusAt(x: Float, y: Float, lock: Boolean): Boolean = false
     fun cancelFocus(): Boolean = false

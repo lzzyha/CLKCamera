@@ -220,7 +220,34 @@ class CameraController(
     @Volatile
     private var preUhdLensIndex: Int = -1
 
+    /**
+     * UI capture mode the 4K policy must respect: "photo" or "video".
+     * Photo and time-lapse modes only ever take stills (the interval shot loop calls
+     * capturePhoto), so the ultra-wide lens and its 0.6x step stay available there even
+     * when videoQuality == UHD. Only real video recording needs the UHD-capable lens.
+     */
+    @Volatile
+    private var captureKind: String = "photo"
+
     private fun wantsUhd(): Boolean = settings.videoQuality.uppercase() == "UHD"
+
+    /** The 4K pin only applies when actual video recording is the selected mode. */
+    private fun wantsUhdPin(): Boolean = wantsUhd() && captureKind == "video"
+
+    /**
+     * UI mode changed ("photo" | "video"). Time-lapse reports "photo": its interval
+     * shots are stills, so 0.6x keeps working there regardless of video quality.
+     */
+    fun setCaptureKind(kind: String) = onCamera {
+        val normalized = if (kind == "video") "video" else "photo"
+        if (captureKind == normalized) return@onCamera
+        captureKind = normalized
+        if (!isRecording && !isSaving) {
+            val changed = applyUhdLensPolicy()
+            val widened = applyEverydayLensPolicy()
+            if (changed || widened) bindIdleInternal(force = true)
+        }
+    }
 
     /** Index of a rear lens that can actually encode UHD, or null if none can. */
     private fun findUhdLensIndex(): Int? {
@@ -241,7 +268,7 @@ class CameraController(
      */
     private fun applyUhdLensPolicy(): Boolean {
         if (isRecording || isSaving) return false
-        if (wantsUhd()) {
+        if (wantsUhdPin()) {
             if (uhdPinned) return false
             val idx = findUhdLensIndex() ?: return false
             uhdLensIndex = idx
@@ -272,6 +299,49 @@ class CameraController(
         NodeState.notice.value = "已切回超广角镜头，0.6x 恢复"
         android.util.Log.i("RCam-Camera", "UHD policy: restored lens #$restored")
         return changed
+    }
+
+    /** Zoom range of an unbound lens from Camera2 characteristics, or null when unreadable. */
+    private fun lensZoomMin(info: CameraInfo): Float? =
+        runCatching {
+            Camera2CameraInfo.from(info)
+                .getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                ?.lower
+        }.getOrNull()
+
+    /** Index of a back lens that offers a real sub-1x (0.6x) step, or null. */
+    private fun findSub1xLensIndex(): Int? {
+        val list = cameraInfos()
+        for (i in list.indices) {
+            val info = list[i]
+            if (facing(info) != CameraSelector.LENS_FACING_BACK) continue
+            val min = lensZoomMin(info) ?: continue
+            if (min < 0.95f) return i
+        }
+        return null
+    }
+
+    /**
+     * Everyday-lens policy (user decision 2027-01-02): photo/time-lapse must always be
+     * able to reach 0.6x. If the session lens cannot do sub-1x while another back lens
+     * can (a stale goodLens memory or a dark-room hop landed us on the main lens),
+     * switch to the sub-1x lens. Only runs outside video mode — video legitimately
+     * trades 0.6x away for UHD on the main lens.
+     */
+    private fun applyEverydayLensPolicy(): Boolean {
+        if (isRecording || isSaving) return false
+        if (captureKind == "video") return false
+        val info = currentInfo() ?: return false
+        val curMin = lensZoomMin(info)
+        if (curMin != null && curMin < 0.95f) return false
+        val wide = findSub1xLensIndex() ?: return false
+        if (wide == lensIndex) return false
+        lensIndex = wide
+        effectiveZoom = effectiveZoom.coerceAtLeast(1f)
+        zoomChangedAt = SystemClock.elapsedRealtime()
+        NodeState.notice.value = "已切回支持 0.6x 的镜头"
+        android.util.Log.i("RCam-Camera", "everyday policy: switched to sub-1x lens #$wide")
+        return true
     }
 
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
@@ -538,6 +608,7 @@ class CameraController(
         lensIndex = savedLensIndex(list.size)
         probeBudget = list.size
         applyUhdLensPolicy()
+        applyEverydayLensPolicy()
         bindIdleInternal(force = true)
     }
 
@@ -620,6 +691,7 @@ class CameraController(
             // use case would silently ignore a photo-quality change until restart.
             if (jpegChanged) imageCapture = null
             applyUhdLensPolicy()
+            applyEverydayLensPolicy()
             bindIdleInternal(force = true)
         }
     }
@@ -766,6 +838,11 @@ class CameraController(
 
     fun startRecording(target: File) = onCamera {
         if (isRecording) throw IllegalStateException("already recording")
+        // A recording started from the web UI while the UI mode was photo/timelapse:
+        // video needs the UHD lens, so apply the pin here (the rebind below picks up
+        // the new lensIndex before the Recorder is built).
+        captureKind = "video"
+        applyUhdLensPolicy()
         val cameraProvider = openProvider()
         // Capability honesty: the ultra-wide logical lens (cam1) tops out at FHD in
         // CameraX's encoder-backed quality list; never pretend UHD was recorded.
@@ -1096,8 +1173,11 @@ class CameraController(
         val avg = (sum / samples).toInt()
         if (avg >= DARK_LEVEL) {
             // This lens sees light; start straight on it next time. Never let the temporary
-            // 4K pin overwrite the remembered everyday (ultra-wide) lens.
-            if (!uhdPinned) rememberLens(lensIndex)
+            // 4K pin overwrite the remembered everyday (ultra-wide) lens. In photo mode also
+            // never remember a lens without sub-1x: that memory is what made 0.6x "often
+            // disappear" after a dark-room hop put the main lens in front.
+            val sub1x = (currentInfo()?.let { lensZoomMin(it) } ?: 1f) < 0.95f
+            if (!uhdPinned && (captureKind == "video" || sub1x)) rememberLens(lensIndex)
             return false
         }
         if (probeBudget <= 0) return false
@@ -1105,7 +1185,11 @@ class CameraController(
         android.util.Log.i("RCam-Camera", "black frames on ${lensLabel()} (avgY=$avg), trying next lens")
         val list = cameraInfos()
         if (list.isEmpty()) return false
-        lensIndex = (lensIndex + 1) % list.size
+        val next = (lensIndex + 1) % list.size
+        // Photo mode must keep 0.6x: never hop onto a lens that cannot do sub-1x
+        // (that hop is exactly how the everyday lens memory got polluted before).
+        if (captureKind != "video" && (lensZoomMin(list[next]) ?: 1f) >= 0.95f) return false
+        lensIndex = next
         rebindAsync(force = true)
         return true
     }

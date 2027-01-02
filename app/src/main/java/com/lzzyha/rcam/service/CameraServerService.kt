@@ -163,6 +163,9 @@ class CameraServerService : LifecycleService() {
 
     fun zoomRange(): Pair<Float, Float>? = runCatching { backend?.cameraState()?.zoomRange() }.getOrNull()
 
+    /** UI mode sync: "photo" | "video"; only video enables the 4K lens pin. */
+    fun setCaptureKind(kind: String) { runCatching { backend?.setCaptureKind(kind) } }
+
     fun zoomRatio(): Float = runCatching { backend?.cameraState()?.currentZoom() ?: 1f }.getOrDefault(1f)
 
     fun setZoom(ratio: Float): Boolean =

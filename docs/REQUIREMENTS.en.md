@@ -129,8 +129,11 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - **0.6x / 1x stacked vertically** against the right edge. **2x was dropped per user request** (digital zoom past 1x only crops pixels).
 - A 28dp square label box keeps "0.6x" on one line and stops the circular background from becoming an oval.
 - 32dp design touch target (=64px) with a smaller visible circle — the finger never misses, yet it looks compact.
-- 0.6x disappears automatically at 4K (the logical camera carrying the ultra-wide only reaches FHD) and returns when switching back to FHD.
-- **If both 0.6x and 1x are missing**: check the tuning sheet's quality — it is probably still on 4K (UHD), whose policy pins the main lens (zoomMin = 1, only one step left so the whole stack hides). Switching back to 1080p / 720p restores both pills. On 2027-01-02 evening the device was put back on 1080p and the "lens memory overwritten by the main lens while pinned, stays on main after FHD" bug was fixed (`preUhdLensIndex` restore).
+- **Both pills are always rendered; the stack is never hidden entirely** (user decision, 2027-01-02 evening). Availability has three cases:
+  - **Photo / time-lapse mode**: 0.6x and 1x are always usable. Time-lapse is periodic stills (`capturePhoto`), so video quality never affects it;
+  - **Video mode + 4K**: 0.6x is **grayed out** (translucent, not clickable), 1x stays normal — hidden never, 1x never disabled;
+  - **Video mode + FHD/HD**: both usable.
+- **If 0.6x is gray in photo mode**: the session lens cannot do sub-1x (`zoomMin ≥ 0.95`). The everyday-lens policy `applyEverydayLensPolicy()` switches back to the sub-1x lens at bind time and self-heals the `goodLens` memory; if it still fails, check the quality setting plus the current mode (only "video + 4K" graying 0.6x is intended behavior).
 
 ### 5.5 Bottom-left battery
 
@@ -176,7 +179,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - **No album in the Mini Program** (see 4.3.5).
 - **No auto-connect on cold start.** The Mini Program opens on the device list and waits for a tap, so it never grabs the camera behind your back.
 - **No auto time-lapse.** `intervalSec` is only a settings value; launching or resuming never starts shooting by itself, so an unattended unit never fires away.
-- **4K and 0.6x are mutually exclusive** (accepted by the user): the logical camera carrying the ultra-wide only reaches FHD, so 4K pins the main sensor at 1x and up with a notice; switching back to FHD restores 0.6x.
+- **4K and 0.6x are mutually exclusive in video mode only** (accepted by the user; refined 2027-01-02 evening): the logical camera carrying the ultra-wide only reaches FHD, so in video mode 4K pins the main sensor at 1x and up with a notice and the 0.6x pill grays out; switching back to FHD, or to photo/time-lapse mode, restores 0.6x. In photo/time-lapse mode 0.6x stays available regardless of the quality setting — verified on device: photo 0.6x/1x switchable (zoomMin 0.6), video+UHD 0.6x gray with zoomMin 1.0, back to photo both pills live.
 - **The 60fps option stays but downgrades honestly.** Both logical cameras cap the standard frame-rate range at 30; 60fps goes through vivo's private EIS path and is unobtainable. No pretending — downgrade and say so.
 - **The remote preview freezes while recording.** A HAL limit on this unit: no combination of Preview+Analysis+Video yields analysis frames, and three streams abort the recording. Better no frames than a failed recording — but it must be labelled honestly.
 - **Photos carry no GPS.** Writing location into Exif is not implemented. `ACCESS_FINE_LOCATION` exists only for Wi-Fi/hotspot capability on Android 12 and below, not for geotagging.

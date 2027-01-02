@@ -307,6 +307,9 @@ class MainActivity : ComponentActivity() {
             captureMode = CaptureMode.TIMELAPSE
             startInterval(prefs.loadSettings().intervalSec)
         }
+        // The controller boots with kind=photo; re-assert the UI's actual mode so a
+        // service restart in video mode still gets the 4K lens pin.
+        syncCaptureKind()
         if (::modeStrip.isInitialized) { refreshModeStrip(); refreshShutterForMode() }
     }
 
@@ -959,24 +962,26 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Zoom steps: 0.6x / 1x only (user dropped the 2x pill — digital zoom past 1x
-     * just crops pixels on this sensor). Each pill is a compact touch target with
-     * >= 4dp gaps; the visible circle is smaller.
+     * just crops pixels on this sensor). Both pills are ALWAYS rendered (user decision
+     * 2027-01-02: photo mode must never lose 0.6x); when the active lens cannot do
+     * sub-1x (4K video pin on the main lens) the 0.6x pill is grayed out, not hidden.
      */
     private fun refreshZoomChips() {
         val service = CameraServerService.current ?: return
         val range = service.zoomRange() ?: return
         val (min, _) = range
+        val subAvailable = min < 0.95f
         val targets = ArrayList<Float>()
-        // Sub-1x step only when the camera really offers one (whitelisted package identity).
-        if (min < 0.95f) targets.add(kotlin.math.round(min * 10f) / 10f)
+        // Sub-1x step: the real lens floor when available, else a disabled 0.6x stub.
+        targets.add(if (subAvailable) kotlin.math.round(min * 10f) / 10f else 0.6f)
         targets.add(1f)
-        val key = targets.joinToString(",")
+        val key = targets.joinToString(",") + "|" + (if (subAvailable) "en" else "dis")
         if (key != zoomTargetsKey || zoomRow.childCount == 0) {
             zoomTargetsKey = key
             zoomRow.removeAllViews()
-            zoomRow.visibility = if (targets.size <= 1) View.GONE else View.VISIBLE
-            if (targets.size <= 1) return
+            zoomRow.visibility = View.VISIBLE
             for (value in targets) {
+                val enabled = subAvailable || value >= 0.95f
                 // 48dp FrameLayout = touch target; the visible 36dp circle is a child,
                 // so the pill looks compact but the finger never misses (Fitts's law).
                 val label = text(formatZoom(value), 12f, true, Gravity.CENTER).apply {
@@ -986,16 +991,20 @@ class MainActivity : ComponentActivity() {
                     // into two lines ("0.6" / "x"). One line, no wrap.
                     maxLines = 1
                     setSingleLine(true)
+                    alpha = if (enabled) 1f else 0.35f
                     // Square round pill: rotating it for portrait keeps the same footprint.
                     rotation = uiContentDeg
                 }
                 val chip = FrameLayout(this).apply {
-                    isClickable = true
-                    setOnClickListener {
-                        CameraServerService.current?.setZoom(value)
-                        postDelayed({ refreshZoomChips() }, 120)
+                    isEnabled = enabled
+                    isClickable = enabled
+                    if (enabled) {
+                        setOnClickListener {
+                            CameraServerService.current?.setZoom(value)
+                            postDelayed({ refreshZoomChips() }, 120)
+                        }
+                        applyRipple(this)
                     }
-                    applyRipple(this)
                     // 28dp square: wide enough for "0.6x" (~45px < 56px) and square so
                     // the oval background stays a circle; the 32dp chip bounds it.
                     addView(label, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
@@ -1015,6 +1024,12 @@ class MainActivity : ComponentActivity() {
         for (i in 0 until zoomRow.childCount) {
             val chip = zoomRow.getChildAt(i) as FrameLayout
             val label = chip.getChildAt(0) as TextView
+            if (!chip.isEnabled) {
+                if (chip.tag != null) { chip.tag = null }
+                label.setTextColor(UiToken.TEXT_HI)
+                label.background = ovalBg(UiToken.GLASS)
+                continue
+            }
             val value = chip.id / 1000f
             val selected = kotlin.math.abs(current - value) < 0.15f
             if (chip.tag is Boolean && chip.tag == selected) continue // no needless redraws
@@ -1085,8 +1100,19 @@ class MainActivity : ComponentActivity() {
         }
         if (captureMode == CaptureMode.TIMELAPSE && intervalRunning()) stopInterval()
         captureMode = mode
+        syncCaptureKind()
         refreshModeStrip()
         refreshShutterForMode()
+    }
+
+    /**
+     * Only real video recording needs the 4K lens pin. Photo and time-lapse are stills
+     * (the interval loop calls capturePhoto), so they keep the ultra-wide 0.6x step
+     * even when videoQuality == UHD.
+     */
+    private fun syncCaptureKind() {
+        val kind = if (captureMode == CaptureMode.VIDEO) "video" else "photo"
+        CameraServerService.current?.setCaptureKind(kind)
     }
 
     /** Selected mode = amber text + sliding amber pill; the rest stay dim white. */
@@ -1167,7 +1193,10 @@ class MainActivity : ComponentActivity() {
             shutterLabel.text = "停止循环"
             // Loop is a video feature; the strip must not keep claiming "time-lapse"
             // just because that was the last mode tapped before the web started a loop.
-            if (captureMode != CaptureMode.VIDEO) captureMode = CaptureMode.VIDEO
+            if (captureMode != CaptureMode.VIDEO) {
+                captureMode = CaptureMode.VIDEO
+                syncCaptureKind()
+            }
             refreshModeStrip()
             applyShutterCaption()
             return

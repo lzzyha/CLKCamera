@@ -351,6 +351,10 @@ class CameraNodeBackend(
     override fun zoomRange(): Pair<Float, Float> =
         runCatching { camera?.zoomRange() }.getOrNull() ?: (1f to 1f)
 
+    override fun setCaptureKind(kind: String) {
+        camera?.setCaptureKind(kind)
+    }
+
     override fun currentZoom(): Float =
         runCatching { camera?.currentZoom() ?: 1f }.getOrDefault(1f)
 
