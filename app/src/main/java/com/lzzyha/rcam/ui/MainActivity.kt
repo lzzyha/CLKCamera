@@ -971,12 +971,13 @@ class MainActivity : ComponentActivity() {
             modeViews[i].alpha = if (locked && !selected) 0.35f else 1f
         }
         // Slide the indicator to the selected cell (equal-width cells: 60dp each
-        // at the 75% scale, strip padding 3dp). Post so the first layout pass
-        // has measured the strip.
+        // at the 75% scale). The indicator is laid out at the strip's paddingLeft
+        // (Gravity.START), so the translation is idx*cell only — adding the 3dp
+        // padding again pushed the rightmost cell past the glass pill's corner.
         if (::modeIndicator.isInitialized) {
             modeStrip.post {
                 val cell = dp(60)
-                val target = (dp(3) + selectedIdx * cell).toFloat()
+                val target = (selectedIdx * cell).toFloat()
                 if (modeIndicator.width == 0) {
                     modeIndicator.translationX = target   // first layout: no animation from 0
                 } else {
