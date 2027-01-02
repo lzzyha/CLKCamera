@@ -9,6 +9,7 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Size
@@ -545,6 +546,24 @@ class CameraController(
         return DeviceOrientation.surfaceRotation(OrientationMath.captureTargetRotation(chosen, mirror))
     }
 
+    /**
+     * True when the active logical camera hands back horizontally mirrored frames.
+     *
+     * Per-lens, measured: on this V2256A camera id 0 (the main lens the 4K policy pins)
+     * mirrors, camera id 1 (multi-camera with 0.6x, the everyday FHD lens) does not. Other
+     * devices' back cameras never mirror, so the quirk is guarded by model.
+     */
+    private fun activeLensMirrored(): Boolean {
+        if (!Build.MODEL.contains("V2256A", ignoreCase = true)) return false
+        val info = currentInfo() ?: return false
+        return cameraIdOf(info) == "0"
+    }
+
+    private fun publishLensTraits() {
+        val mirrored = activeLensMirrored()
+        if (NodeState.lensMirrored.value != mirrored) NodeState.lensMirrored.value = mirrored
+    }
+
     private fun displayRotation(): Int = runCatching {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             (context as? android.app.Activity)?.display?.rotation ?: -1
@@ -606,19 +625,25 @@ class CameraController(
             target.delete()
             throw IllegalStateException("photo capture produced no data")
         }
-        unmirrorPhoto(target)
+        unmirrorPhoto(target, activeLensMirrored())
     }
 
     /**
-     * Undoes the cover camera's mirrored output on a saved still.
+     * Applies the EXIF orientation to a saved still and — only for a lens that streams
+     * mirrored frames — undoes the mirror, re-encoding the JPEG (orientation tag gone
+     * because the pixels are now upright).
      *
-     * The HAL streams mirrored frames to every use case (preview, MJPEG, stills, video),
-     * so an untouched JPEG of a labelled bottle reads backwards. Decode, apply the EXIF
-     * orientation, flip horizontally in display space and re-encode (orientation becomes
-     * 1 because the pixels are now upright). On any failure the original file is left
-     * untouched — mirrored, but never lost.
+     * ★ The mirroring is per logical camera, not a device-wide HAL trait (2027-01-02
+     * evening, measured on the V2256A): camera id 0 mirrors, camera id 1 (0.6x everyday
+     * lens) does not. An unconditional flip keeps lens 1 mirrored — that was the "preview
+     * still mirrored" regression. And the flip has to happen in DISPLAY space, i.e. after
+     * the EXIF rotation (`postScale` last): for mirrored lenses CameraX's rotated output is
+     * upright + horizontally mirrored in every pose, so one display-space flip fixes it
+     * for 0°/90°/180°/270° alike. Flipping the raw buffer before rotating (the previous
+     * attempt) turned portrait stills into a vertical reflection. On any failure the
+     * original file is left untouched — never lost.
      */
-    private fun unmirrorPhoto(target: File) {
+    private fun unmirrorPhoto(target: File, mirrored: Boolean) {
         val orientation = runCatching {
             android.media.ExifInterface(target.absolutePath).getAttributeInt(
                 android.media.ExifInterface.TAG_ORIENTATION,
@@ -628,12 +653,6 @@ class CameraController(
         val src = runCatching { BitmapFactory.decodeFile(target.absolutePath) }.getOrNull() ?: return
         try {
             val matrix = Matrix()
-            // ★ Flip the RAW buffer first (undo the HAL mirror in sensor space), THEN apply
-            // the EXIF rotation to display space. The old order (rotate, then flip
-            // horizontally in display space) only worked for 0°/180°: for a quarter turn the
-            // mirrored axis becomes vertical, so a horizontal flip left the still upside
-            // down. Portrait placements (targetRotation 90/270) hit exactly that case.
-            matrix.postScale(-1f, 1f)
             when (orientation) {
                 android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                 android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
@@ -648,6 +667,16 @@ class CameraController(
                     matrix.postScale(-1f, 1f)
                 }
                 android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            }
+            if (mirrored) {
+                // Undo the mirror in display space, after the EXIF rotation (camera 0).
+                matrix.postScale(-1f, 1f)
+            } else {
+                // Camera 1's JPEG comes out half a turn off once CameraX has applied its own
+                // EXIF rotation (measured: upright scene saved upside down, label readable
+                // only after a 180° turn). Its sensor mount is 180° opposite camera 0's, which
+                // is why the shot targetRotation calibrated on camera 0 lands inverted here.
+                matrix.postRotate(180f)
             }
             val fixed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
             try {
@@ -888,6 +917,7 @@ class CameraController(
         imageCapture = capture
         videoCapture = null
         lastError = ""
+        publishLensTraits()
     }
 
     /**
@@ -914,6 +944,7 @@ class CameraController(
         boundUseCases.clear()
         boundUseCases.addAll(uses)
         bindAt = SystemClock.elapsedRealtime()
+        publishLensTraits()
     }
 
     /**
@@ -1015,11 +1046,13 @@ class CameraController(
                 lastAnalysisRotation = rotDeg
                 android.util.Log.i("RCam-Camera", "analysis rotationDegrees=$rotDeg buffer=${image.width}x${image.height}")
             }
-            // ImageAnalysis reports the rotation for the default target rotation (0), while
-            // on this cover the upright frame needs the same target rotation the stills
-            // use (captureRotation() = 2 / 180°), i.e. a half turn more than CameraX
-            // assumes. Verified: with 90 alone the MJPEG preview came out 180° upside down.
-            val frame = transform(raw.toByteArray(), (rotDeg + 180) % 360, settings.previewWidth)
+            // Per-lens again: camera id 0 (mirrored, pinned by 4K) needs the half turn more
+            // plus the horizontal flip; camera id 1 (everyday lens) is upright with plain
+            // rotationDegrees and NO flip — verified by reading a bottle label in
+            // /api/v1/preview.jpg on both lenses.
+            val mirrored = activeLensMirrored()
+            val deg = if (mirrored) (rotDeg + 180) % 360 else rotDeg
+            val frame = transform(raw.toByteArray(), deg, settings.previewWidth, mirrored)
             frameSink(frame)
             analyzedFrames++
         } catch (t: Throwable) {
@@ -1118,13 +1151,13 @@ class CameraController(
         return out
     }
 
-    private fun transform(jpeg: ByteArray, rotationDegrees: Int, maxWidth: Int): ByteArray {
+    private fun transform(jpeg: ByteArray, rotationDegrees: Int, maxWidth: Int, mirror: Boolean): ByteArray {
         val src = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
-        // The cover camera streams mirrored frames for every use case: rotate to upright,
-        // then flip back horizontally (same HAL mirror as the stills).
+        // Mirror only when the active lens streams mirrored frames (camera 0 on this unit);
+        // camera 1's frames are already the right way round.
         val matrix = Matrix().apply {
             postRotate(rotationDegrees.toFloat())
-            postScale(-1f, 1f)
+            if (mirror) postScale(-1f, 1f)
         }
         val rotated: Bitmap = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
         val scaled: Bitmap = if (rotated.width > maxWidth) {

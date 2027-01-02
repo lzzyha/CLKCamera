@@ -52,4 +52,16 @@ object NodeState {
 
     /** False while the device lies nearly flat, where the roll angle is meaningless. */
     val deviceReliable = MutableStateFlow(true)
+
+    /**
+     * True when the ACTIVE lens streams horizontally mirrored frames.
+     *
+     * Measured on this cover-only V2256A (2027-01-02 evening): the mirroring is per logical
+     * camera and NOT a device-wide HAL trait. Camera id 0 (main, pinned by the 4K policy)
+     * mirrors; camera id 1 (the multi-camera carrying 0.6x, everyday lens) does not. Applying
+     * the old unconditional flip on lens 1 is what kept the preview mirrored after the UHD
+     * policy fix moved the app back onto lens 1. Consumers: the PreviewView transform, the
+     * still un-mirror and the MJPEG transform.
+     */
+    val lensMirrored = MutableStateFlow(false)
 }

@@ -1782,6 +1782,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 launch {
+                    NodeState.lensMirrored.collect {
+                        if (!innerParked && ::previewView.isInitialized) {
+                            previewView.post { applyCoverPreviewRotation(previewView.width, previewView.height) }
+                        }
+                    }
+                }
+                launch {
                     NodeState.notice.collect { msg ->
                         // Only the real cover UI consumes notices; the parked inner
                         // duplicate would otherwise swallow them into an invisible window.
@@ -2019,16 +2026,19 @@ class MainActivity : ComponentActivity() {
      * `lock 3` otherwise. Two different corrections are therefore needed:
      *
      * - rotation 0 (normal case, our activity on top — `wm user-rotation -d 1` = lock 0):
-     *   CameraX already turns the sensor buffer to match logical display coordinates, so the
-     *   frame direction is right, but (a) the cover camera HAL streams horizontally mirrored
-     *   frames (a labelled bottle reads backwards) and (b) the whole view tree is drawn under
-     *   `root.rotation = 180f`. Empirically the user-view preview then equals a 180° rotation
-     *   of the saved still (upside-down AND mirrored), so the fix is a plain horizontal flip
-     *   on the view — `rotation = 0f, scaleX = -1f`. (Rotation 180 here double-turns and is
-     *   what caused the "upside-down and mirrored" regression.)
+     *   CameraX already turns the sensor buffer to match logical display coordinates, and
+     *   the whole view tree is drawn under `root.rotation = 180f`, which cancels the panel's
+     *   physical 180° flip for BOTH the UI and the preview. What is left is per LENS
+     *   (2027-01-02 evening, measured):
+     *     · camera id 1 (multi-camera, 0.6x, everyday FHD lens): no mirror at all — the raw
+     *       preview is already upright and correctly handed, so NO view transform.
+     *     · camera id 0 (main lens, pinned by the 4K policy): the HAL streams it mirrored
+     *       and CameraX's preview is a half turn off too; the combined correction is a
+     *       vertical flip of the view (`scaleY = -1`), verified against a labelled bottle.
+     *   NodeState.lensMirrored carries which case is active and re-triggers this function.
      * - rotation 270 (`quarterTurn`): lay the view out with swapped width/height so the
-     *   FILL_CENTER crop is computed for the final portrait frame, then turn it -90° with a
-     *   vertical flip to undo the same HAL mirroring.
+     *   FILL_CENTER crop is computed for the final portrait frame, then turn it -90° (plus
+     *   the vertical flip only for the mirrored lens).
      *
      * Re-invoked from onConfigurationChanged as well, because a rotation lock change does not
      * always change the layer's layout bounds.
@@ -2036,29 +2046,33 @@ class MainActivity : ComponentActivity() {
     private fun applyCoverPreviewRotation(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val d = currentDisplay() ?: return
+        val mirrored = NodeState.lensMirrored.value
         val quarterTurn = d.displayId != android.view.Display.DEFAULT_DISPLAY &&
             d.rotation == android.view.Surface.ROTATION_270
         val lp = previewView.layoutParams as? FrameLayout.LayoutParams ?: return
         if (!quarterTurn) {
+            val wantSx = 1f
+            val wantSy = if (mirrored) -1f else 1f
             if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
                 lp.height != FrameLayout.LayoutParams.MATCH_PARENT ||
                 lp.gravity != -1 ||
-                previewView.rotation != 0f || previewView.scaleX != -1f || previewView.scaleY != 1f
+                previewView.rotation != 0f || previewView.scaleX != wantSx || previewView.scaleY != wantSy
             ) {
                 lp.width = FrameLayout.LayoutParams.MATCH_PARENT
                 lp.height = FrameLayout.LayoutParams.MATCH_PARENT
                 lp.gravity = -1   // back to default (no gravity) after a quarter-turn layout
                 previewView.layoutParams = lp
                 previewView.rotation = 0f
-                previewView.scaleX = -1f
-                previewView.scaleY = 1f
+                previewView.scaleX = wantSx
+                previewView.scaleY = wantSy
             }
             return
         }
-        // Quarter turn: the same HAL mirroring is undone with a vertical flip after -90°.
+        // Quarter turn: -90° layout, with the vertical flip only for a mirrored lens.
+        val wantSy = if (mirrored) -1f else 1f
         if (lp.width == height && lp.height == width &&
             lp.gravity == Gravity.CENTER && previewView.rotation == -90f &&
-            previewView.scaleX == 1f && previewView.scaleY == -1f
+            previewView.scaleX == 1f && previewView.scaleY == wantSy
         ) return
         lp.width = height
         lp.height = width
@@ -2066,7 +2080,7 @@ class MainActivity : ComponentActivity() {
         previewView.layoutParams = lp
         previewView.rotation = -90f
         previewView.scaleX = 1f
-        previewView.scaleY = -1f
+        previewView.scaleY = wantSy
     }
 
     private fun attachPreview() {
