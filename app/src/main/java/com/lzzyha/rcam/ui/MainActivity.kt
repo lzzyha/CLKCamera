@@ -3,6 +3,7 @@ package com.lzzyha.rcam.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -155,6 +156,21 @@ class MainActivity : ComponentActivity() {
         maybeAskBatteryExemption()
         applyKioskChrome()
         installBackGuard()
+    }
+
+    /**
+     * The cover display's rotation flips between 0 and 3 (superxflip_cover rotate-watch sets
+     * `wm user-rotation -d 1 lock 0` while our LANDSCAPE activity is on top, `lock 3` for
+     * other top apps). The layer's bounds do not always change when that happens, so the
+     * layout listener alone can miss it — re-apply the preview correction on every config
+     * change as well. (Manifest declares configChanges=orientation|screenSize, so the
+     * activity is not recreated.)
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::previewView.isInitialized) {
+            previewView.post { applyCoverPreviewRotation(previewView.width, previewView.height) }
+        }
     }
 
     /**
@@ -1997,12 +2013,25 @@ class MainActivity : ComponentActivity() {
         else @Suppress("DEPRECATION") windowManager.defaultDisplay
 
     /**
-     * CameraX computes its preview transform from `display.rotation`. On the vivo X Flip cover
-     * panel that rotation (3, locked by SuperXflip) does not describe the panel's mounting, so
-     * the viewfinder ends up rotated 90° clockwise against the UI text and against the saved
-     * photo. Counter-rotate the whole PreviewView: lay it out with swapped width/height (so the
-     * FILL_CENTER crop is computed for the final portrait frame instead of a wrong one) and turn
-     * it -90°. The default display is left untouched.
+     * Preview transform for the cover panel. CameraX derives its preview transform from
+     * `display.rotation`, and on display 1 that value is NOT stable: the superxflip_cover
+     * rotate-watch flips it between `lock 0` while our (LANDSCAPE) activity is on top and
+     * `lock 3` otherwise. Two different corrections are therefore needed:
+     *
+     * - rotation 0 (normal case, our activity on top — `wm user-rotation -d 1` = lock 0):
+     *   CameraX already turns the sensor buffer to match logical display coordinates, so the
+     *   frame direction is right, but (a) the cover camera HAL streams horizontally mirrored
+     *   frames (a labelled bottle reads backwards) and (b) the whole view tree is drawn under
+     *   `root.rotation = 180f`. Empirically the user-view preview then equals a 180° rotation
+     *   of the saved still (upside-down AND mirrored), so the fix is a plain horizontal flip
+     *   on the view — `rotation = 0f, scaleX = -1f`. (Rotation 180 here double-turns and is
+     *   what caused the "upside-down and mirrored" regression.)
+     * - rotation 270 (`quarterTurn`): lay the view out with swapped width/height so the
+     *   FILL_CENTER crop is computed for the final portrait frame, then turn it -90° with a
+     *   vertical flip to undo the same HAL mirroring.
+     *
+     * Re-invoked from onConfigurationChanged as well, because a rotation lock change does not
+     * always change the layer's layout bounds.
      */
     private fun applyCoverPreviewRotation(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
@@ -2011,24 +2040,16 @@ class MainActivity : ComponentActivity() {
             d.rotation == android.view.Surface.ROTATION_270
         val lp = previewView.layoutParams as? FrameLayout.LayoutParams ?: return
         if (!quarterTurn) {
-            // Display rotation 0 (the landscape lock SuperXflip keeps while we are on top):
-            // CameraX turns the sensor buffer so the viewfinder is upright in *logical*
-            // display coordinates. But the physical cover panel is mounted flipped 180°
-            // (that is why the UI tree carries root.rotation = 180f), and PreviewView is a
-            // child of that tree too — so the preview alone comes out upside-down.
-            // On top of that the cover camera HAL streams mirrored frames (2027-01-02: a
-            // still of a labelled bottle reads backwards), so the view must also flip
-            // horizontally: rotation 180 + scaleX = -1 composes to a screen-space
-            // horizontal flip (R180 ∘ Sx). Verified against a saved still: the label text
-            // reads the right way round and the correlation peaks at (0°, non-mirrored).
             if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
                 lp.height != FrameLayout.LayoutParams.MATCH_PARENT ||
-                previewView.rotation != 180f || previewView.scaleX != -1f || previewView.scaleY != 1f
+                lp.gravity != -1 ||
+                previewView.rotation != 0f || previewView.scaleX != -1f || previewView.scaleY != 1f
             ) {
                 lp.width = FrameLayout.LayoutParams.MATCH_PARENT
                 lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = -1   // back to default (no gravity) after a quarter-turn layout
                 previewView.layoutParams = lp
-                previewView.rotation = 180f
+                previewView.rotation = 0f
                 previewView.scaleX = -1f
                 previewView.scaleY = 1f
             }
