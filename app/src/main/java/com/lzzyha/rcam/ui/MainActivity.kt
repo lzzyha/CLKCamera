@@ -489,9 +489,6 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 0, 0, 0)
             isClickable = true
             setOnClickListener { showInfo(true) }
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                if (uiContentDeg == 90f || uiContentDeg == 270f) placeIpView()
-            }
         }
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -568,9 +565,9 @@ class MainActivity : ComponentActivity() {
             topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
-        // IP:port line: same slot it occupied inside the top bar (left 10dp, below the
-        // 36dp lamp row), but parented to the full-screen layer so the vertical column
-        // used in portrait is never clipped by the bar's bounds.
+        // The IP line is too long to turn (user request): it stays horizontal in every pose.
+        // It still lives on the layer (same slot as before: left 10dp / top 46dp, i.e. under
+        // the 36dp lamp row), which costs nothing and leaves the bar's height untouched.
         layer.addView(
             ipView,
             FrameLayout.LayoutParams(
@@ -838,6 +835,10 @@ class MainActivity : ComponentActivity() {
         val batteryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            // In portrait both children turn 90° and become TALLER than this 13dp row;
+            // without this the row clips their top/bottom (user: percent was cut off).
+            clipChildren = false
+            clipToPadding = false
             // 24x13 box: the 4-segment cell is wider than the old bar; height stays
             // so the row centerline still matches the mode strip.
             addView(batteryIcon, LinearLayout.LayoutParams(dp(24), dp(13)))
@@ -1007,7 +1008,8 @@ class MainActivity : ComponentActivity() {
         if (::serviceIcon.isInitialized) serviceIcon.rotation = deg
         if (::remoteIcon.isInitialized) remoteIcon.rotation = deg
         if (::webIcon.isInitialized) webIcon.rotation = deg
-        if (::ipView.isInitialized) placeIpView()
+        // ipView deliberately left alone: the address line is too long to turn without
+        // landing on the lamps / running off the panel (user request).
         if (::torchGlyph.isInitialized) torchGlyph.rotation = deg
         if (::tuneLabel.isInitialized) tuneLabel.rotation = deg
         if (::batteryIcon.isInitialized) batteryIcon.rotation = deg
@@ -1018,31 +1020,6 @@ class MainActivity : ComponentActivity() {
             for (i in 0 until zoomRow.childCount) {
                 ((zoomRow.getChildAt(i) as? android.view.ViewGroup)?.getChildAt(0))?.rotation = deg
             }
-        }
-    }
-
-    /**
-     * The IP:port line is much wider than tall, so a plain centre-pivot quarter turn would
-     * land it on top of the lamp circles (and get clipped by the bar). For ±90° rotate it
-     * around its own centre and slide the resulting vertical column just past the original
-     * box: top edge stays on the original line, clear of the lamps and the album stack.
-     */
-    private fun placeIpView() {
-        if (ipView.width == 0 || ipView.height == 0) return
-        val w = ipView.width.toFloat()
-        val h = ipView.height.toFloat()
-        val deg = uiContentDeg
-        ipView.pivotX = w / 2f
-        ipView.pivotY = h / 2f
-        ipView.rotation = deg
-        if (deg == 90f || deg == 270f) {
-            val targetLeft = ipView.left + w + dp(4)
-            val targetTop = ipView.top
-            ipView.translationX = targetLeft + h / 2f - (ipView.left + w / 2f)
-            ipView.translationY = targetTop + w / 2f - (ipView.top + h / 2f)
-        } else {
-            ipView.translationX = 0f
-            ipView.translationY = 0f
         }
     }
 
