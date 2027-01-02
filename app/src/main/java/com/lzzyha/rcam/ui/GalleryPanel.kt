@@ -79,6 +79,10 @@ internal class GalleryPanel(
     private var viewerGeneration = 0
     private var viewerConfirmDelete = false
     private var viewerDeleting = false
+    // Viewer reuse for the recycle bin: the same slice shows trashItems[viewerIndex]
+    // with 关闭/恢复 buttons instead of 返回/删除 (user: tapping a bin cell must NOT
+    // restore directly; open a preview first).
+    private var viewerTrashMode = false
     private var downX = 0f
     private var downY = 0f
 
@@ -478,7 +482,9 @@ internal class GalleryPanel(
             ) { onDeleteTap() }, actionLp())
             actionsBox.addView(actionButton("取消", NEUTRAL_BG, Color.WHITE) { exitSelectMode() }, actionLp())
         } else {
-            actionsBox.addView(actionButton("回收站", NEUTRAL_BG, Color.WHITE) { openTrash() }, actionLp())
+            // Extra right margin: the bin key sits apart from 选择/返回 (user request),
+            // so a stray thumb can't hop between the three.
+            actionsBox.addView(actionButton("回收站", NEUTRAL_BG, Color.WHITE) { openTrash() }, actionLp(gapRight = d(12)))
             actionsBox.addView(actionButton("选择", UiToken.ACCENT, UiToken.ON_ACCENT) {
                 enterSelectMode(null)
             }, actionLp())
@@ -486,11 +492,14 @@ internal class GalleryPanel(
         }
     }
 
-    private fun actionLp(): LinearLayout.LayoutParams =
+    private fun actionLp(gapLeft: Int = d(3), gapRight: Int = 0): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = d(3) }
+        ).apply {
+            leftMargin = gapLeft
+            rightMargin = gapRight
+        }
 
     private fun actionButton(label: String, bg: Int, fg: Int, onClick: () -> Unit): TextView =
         TextView(activity).apply {
@@ -793,7 +802,7 @@ internal class GalleryPanel(
         entries.removeAll { it.id in ids }
         selected.removeAll(ids)
         for (id in ids) thumbCache.remove(id)
-        if (viewer.visibility == View.VISIBLE && viewerIndex >= entries.size) closeViewer()
+        if (viewer.visibility == View.VISIBLE && !viewerTrashMode && viewerIndex >= entries.size) closeViewer()
         if (selectMode && selected.isEmpty()) {
             // keep select mode; nothing selected now
         }
@@ -832,6 +841,26 @@ internal class GalleryPanel(
 
     private fun openViewer(index: Int) {
         if (index !in entries.indices) return
+        viewerTrashMode = false
+        viewerBack.text = "返回"
+        viewerIndex = index
+        viewer.visibility = View.VISIBLE
+        resetViewerDelete()
+        showViewerEntry()
+    }
+
+    /** Bin preview: same viewer slice, 关闭/恢复 pills, swipe walks the bin list. */
+    private fun openTrashViewer(index: Int) {
+        if (index !in trashItems.indices) return
+        // The trash slice was built after the viewer, so it sits on top of it in
+        // z-order (and is clickable + opaque); lift the viewer back to the front or
+        // the bin preview would open invisibly beneath the grid.
+        root.removeView(viewer)
+        root.addView(viewer, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        viewerTrashMode = true
+        viewerBack.text = "关闭"
         viewerIndex = index
         viewer.visibility = View.VISIBLE
         resetViewerDelete()
@@ -844,28 +873,44 @@ internal class GalleryPanel(
         videoView.visibility = View.GONE
         imageView.setImageDrawable(null)
         viewerIndex = -1
+        viewerTrashMode = false
         viewer.visibility = View.GONE
         resetViewerDelete()
     }
 
     private fun stepViewer(delta: Int) {
         if (viewerDeleting) return
+        val size = if (viewerTrashMode) trashItems.size else entries.size
         val next = viewerIndex + delta
-        if (next !in entries.indices) return
+        if (next !in 0 until size) return
         viewerIndex = next
         resetViewerDelete()
         showViewerEntry()
     }
 
-    /** Drops the pending confirm state and restores the viewer delete pill label. */
+    /** Drops the pending confirm state and restores the viewer pill for the active mode. */
     private fun resetViewerDelete() {
         root.removeCallbacks(viewerConfirmReset)
         viewerConfirmDelete = false
-        if (!viewerDeleting) viewerDelete.text = "删除"
+        if (viewerTrashMode) {
+            viewerDelete.text = "恢复"
+            viewerDelete.setTextColor(UiToken.ON_ACCENT)
+            viewerDelete.background = rounded(UiToken.ACCENT, d(18))
+        } else if (!viewerDeleting) {
+            viewerDelete.text = "删除"
+            viewerDelete.setTextColor(Color.WHITE)
+            viewerDelete.background = rounded(UiToken.REC_SOLID, d(18))
+        }
     }
 
     private fun onViewerDeleteTap() {
         if (viewerDeleting) return
+        if (viewerTrashMode) {
+            // Restore is non-destructive (the item can be deleted again), so it goes
+            // straight through without a confirm step (恢复全部 has none either).
+            trashItems.getOrNull(viewerIndex)?.let { restoreOne(it) }
+            return
+        }
         val entry = entries.getOrNull(viewerIndex) ?: return
         if (!viewerConfirmDelete) {
             viewerConfirmDelete = true
@@ -920,6 +965,10 @@ internal class GalleryPanel(
     }
 
     private fun showViewerEntry() {
+        if (viewerTrashMode) {
+            showTrashViewerEntry()
+            return
+        }
         val entry = entries.getOrNull(viewerIndex) ?: return
         val generation = ++viewerGeneration
         runCatching { videoView.stopPlayback() }
@@ -953,7 +1002,7 @@ internal class GalleryPanel(
             val bitmap = withContext(Dispatchers.IO) {
                 runCatching {
                     val uri = service.mediaUri(entry)
-                    decodeFull(entry, uri)
+                    decodeFull(uri)
                 }.getOrNull()
             }
             if (generation != viewerGeneration) return@launch
@@ -965,12 +1014,58 @@ internal class GalleryPanel(
         }
     }
 
+    /** Full-screen preview of a bin item (photo or video) for the trash viewer. */
+    private fun showTrashViewerEntry() {
+        val item = trashItems.getOrNull(viewerIndex) ?: return
+        val generation = ++viewerGeneration
+        runCatching { videoView.stopPlayback() }
+        videoView.visibility = View.GONE
+        videoView.setOnPreparedListener(null)
+        videoView.setOnErrorListener(null)
+        imageView.setImageDrawable(null)
+        imageView.visibility = View.VISIBLE
+        viewerCaption.text = "${viewerIndex + 1} / ${trashItems.size} · ${item.name}"
+        val service = CameraServerService.current ?: return
+        val file = service.trashFile(item)
+        if (file == null) {
+            notice("文件读不到")
+            return
+        }
+        if (item.type == "video") {
+            imageView.visibility = View.GONE
+            videoView.visibility = View.VISIBLE
+            videoView.setOnPreparedListener { mp ->
+                mp.isLooping = true
+                videoView.start()
+            }
+            videoView.setOnErrorListener { _, _, _ ->
+                if (generation == viewerGeneration) notice("无法播放这个视频")
+                true
+            }
+            runCatching { videoView.setVideoURI(Uri.fromFile(file)) }
+                .onFailure { notice("无法播放这个视频") }
+            return
+        }
+        activity.lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                runCatching { decodeFull(Uri.fromFile(file)) }.getOrNull()
+            }
+            if (generation != viewerGeneration) return@launch
+            if (bitmap == null) {
+                notice("图片读不到")
+                return@launch
+            }
+            imageView.setImageBitmap(bitmap)
+        }
+    }
+
     /** Decode a photo for the 682×422 panel (2x headroom), honouring EXIF orientation. */
-    private fun decodeFull(entry: MediaEntry, uri: Uri?): Bitmap? {
+    private fun decodeFull(uri: Uri?): Bitmap? {
+        if (uri == null) return null
         val maxW = 1364
         val maxH = 844
         val resolver = activity.contentResolver
-        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val decoded = runCatching {
                 val source = ImageDecoder.createSource(resolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
@@ -993,25 +1088,13 @@ internal class GalleryPanel(
         // API 26–27 (or an ImageDecoder miss): plain stream decode with sample size.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching {
-            if (uri != null) {
-                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            } else {
-                CameraServerService.current?.mediaFileOf(entry)?.let {
-                    BitmapFactory.decodeFile(it.absolutePath, bounds)
-                }
-            }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         }
         var sample = 1
         while (bounds.outWidth / sample > maxW || bounds.outHeight / sample > maxH) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         return runCatching {
-            if (uri != null) {
-                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-            } else {
-                CameraServerService.current?.mediaFileOf(entry)?.let {
-                    BitmapFactory.decodeFile(it.absolutePath, opts)
-                }
-            }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         }.getOrNull()
     }
 
@@ -1144,14 +1227,12 @@ internal class GalleryPanel(
         frame.addView(image, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
         ))
-        val restore = actionButton("恢复", UiToken.ACCENT, UiToken.ON_ACCENT) { restoreOne(item) }
-        frame.addView(restore, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply { bottomMargin = d(6) })
-        // Tapping anywhere on the cell also restores; restoring is non-destructive
-        // (the item can be deleted again), so a generous hit area beats a tiny pill.
-        frame.setOnClickListener { restoreOne(item) }
+        // Tapping a bin cell opens the full-screen preview with 关闭/恢复 pills —
+        // restoring used to fire on any touch, which was far too easy to hit by
+        // accident (user request: never restore on a bare tap).
+        frame.setOnClickListener {
+            openTrashViewer(trashItems.indexOfFirst { it.id == item.id })
+        }
         return TrashCell(frame, image, item)
     }
 
@@ -1196,6 +1277,17 @@ internal class GalleryPanel(
                 if (ok) {
                     dropTrashItems(setOf(item.id))
                     notice("已恢复 ${item.name}")
+                    // Bin viewer open on the restored item: slide to the next one,
+                    // or close when the bin just went empty.
+                    if (viewer.visibility == View.VISIBLE && viewerTrashMode) {
+                        if (trashItems.isEmpty()) {
+                            closeViewer()
+                        } else {
+                            viewerIndex = viewerIndex.coerceAtMost(trashItems.size - 1)
+                            resetViewerDelete()
+                            showViewerEntry()
+                        }
+                    }
                 } else {
                     notice("恢复失败")
                 }

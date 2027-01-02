@@ -138,6 +138,9 @@ class CameraServerService : LifecycleService() {
     fun trashThumb(item: TrashItem): File? =
         runCatching { backend?.trashThumb(item) }.getOrNull()
 
+    fun trashFile(item: TrashItem): File? =
+        runCatching { backend?.trashFile(item) }.getOrNull()
+
     fun restoreTrash(item: TrashItem): Boolean =
         runCatching { backend?.restoreTrash(item) == true }.getOrDefault(false)
 

@@ -355,7 +355,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildCameraLayer(): View {
-        val layer = FrameLayout(this)
+        val layer = FrameLayout(this).apply {
+            // Rotated readouts (battery row, shutter caption) overflow their own rows by
+            // a few px in portrait poses; no container in this overlay may clip them.
+            clipChildren = false
+            clipToPadding = false
+        }
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -688,6 +693,10 @@ class MainActivity : ComponentActivity() {
         val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            // Shutter caption turns 90° in portrait and grows past its wrap_content slot;
+            // unclip so neither this panel nor anything above it cuts the glyph ends.
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(UiToken.S5), dp(UiToken.S1), dp(UiToken.S5), dp(2))
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
@@ -789,6 +798,10 @@ class MainActivity : ComponentActivity() {
         val shutterColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            // The rotated caption extends past this column's bounds in portrait poses;
+            // the row itself must not clip it (ancestors are unclipped too).
+            clipChildren = false
+            clipToPadding = false
             addView(shutterLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(1) })
@@ -1010,13 +1023,21 @@ class MainActivity : ComponentActivity() {
      * three labels inside the cells turn.
      */
     private fun applyUiOrientation(rotation: Int, reliable: Boolean) {
+        // Verification hook: `settings global clk_ui_orient 0..3` pins the pose
+        // regardless of the sensor, so the four-pose regression screenshots can be
+        // staged without physically moving the rig. Delete the setting to release.
+        val pinned = runCatching {
+            android.provider.Settings.Global.getInt(contentResolver, "clk_ui_orient", -1)
+        }.getOrDefault(-1)
+        val effRotation = if (pinned >= 0) pinned else rotation
+        val effReliable = if (pinned >= 0) true else reliable
         // Lying flat gives a meaningless roll: keep the last good pose instead of flipping.
-        if (!reliable) return
-        if (rotation == uiContentRotation) return
-        uiContentRotation = rotation
-        val deg = OrientationMath.contentRotationFor(rotation)
+        if (!effReliable) return
+        if (effRotation == uiContentRotation) return
+        uiContentRotation = effRotation
+        val deg = OrientationMath.contentRotationFor(effRotation)
         uiContentDeg = deg
-        uiTrace("ui orient: device=$rotation -> glyphs ${deg.toInt()}°")
+        uiTrace("ui orient: device=$effRotation -> glyphs ${deg.toInt()}°")
         rotateReadableContent(deg)
     }
 
@@ -1024,8 +1045,11 @@ class MainActivity : ComponentActivity() {
         if (::serviceIcon.isInitialized) serviceIcon.rotation = deg
         if (::remoteIcon.isInitialized) remoteIcon.rotation = deg
         if (::webIcon.isInitialized) webIcon.rotation = deg
-        // ipView deliberately left alone: the address line is too long to turn without
-        // landing on the lamps / running off the panel (user request).
+        // ipView stays horizontal at the 0°/90° poses (user request: too long to turn
+        // without landing on the lamps / running off the panel); only the flipped-
+        // landscape pose (content 180°) turns it 180°, so it reads upright again
+        // instead of upside-down. Position and tap target never change.
+        if (::ipView.isInitialized) ipView.rotation = if (deg == 180f) 180f else 0f
         if (::torchGlyph.isInitialized) torchGlyph.rotation = deg
         if (::tuneLabel.isInitialized) tuneLabel.rotation = deg
         if (::batteryIcon.isInitialized) batteryIcon.rotation = deg
@@ -1806,6 +1830,10 @@ class MainActivity : ComponentActivity() {
                         if (cameraLayer.visibility == View.VISIBLE) {
                             refreshBattery()
                         }
+                        // Picks up `clk_ui_orient` pin changes without a restart and
+                        // self-heals the pose after the pin is cleared (no-op otherwise:
+                        // the rotation equals uiContentRotation and returns early).
+                        applyUiOrientation(NodeState.deviceRotation.value, NodeState.deviceReliable.value)
                         // The ROM can move a live activity to the inner display without
                         // any lifecycle callback; park this copy so the cover stays real.
                         ensureCoverDisplay("watchdog")

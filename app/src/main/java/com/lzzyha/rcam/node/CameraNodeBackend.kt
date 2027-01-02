@@ -276,6 +276,9 @@ class CameraNodeBackend(
 
     fun trashThumb(item: TrashItem): File? = trash.thumb(item)
 
+    /** Full-size payload of a bin item (viewer preview). */
+    fun trashFile(item: TrashItem): File? = trash.fileOf(item)
+
     /** Puts a trashed item back; only drops the bin entry once the restore succeeded. */
     fun restoreTrash(item: TrashItem): Boolean {
         val file = trash.fileOf(item)
