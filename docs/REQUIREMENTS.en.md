@@ -202,7 +202,7 @@ Mirrors [交接.md](交接.md) §13:
 | Whether the spoofed identity still passes the HAL gate after a device swap / OTA | Unverified |
 | The `com.iqoo.engineermode` (spoofeng) alternate identity | Unverified; variant disabled by default |
 | Visual effect of stabilization | Settings path confirmed; outdoor footage still to be judged |
-| Watchdog boot start depends on DirtyFrag restoring root | Consider making `cover_recover` boot-triggered too |
+| ~~Watchdog boot start depends on DirtyFrag restoring root~~ | **Solved (2027-01-02)**: whitelisting df.root for Doze lets its BootReceiver run the exploit at boot; the whole chain is self-healing (see handoff §5.4/§7.2) |
 | Long-session device testing of the Mini Program BLE link | Short-session verification only so far |
 | Running the iOS app on a real device | CI builds the simulator target only |
 

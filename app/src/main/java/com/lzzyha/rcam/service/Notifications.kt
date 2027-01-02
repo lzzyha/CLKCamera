@@ -43,7 +43,11 @@ object Notifications {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(openIntent)
-            .setOngoing(true)
+            // Keep the notification dismissible. (The old setOngoing(true) was NOT
+            // the cause of vivo pem's "WithOutCancelNoti" kills — removing it did not
+            // stop them; the real fix is the ABE high-power whitelist, see
+            // tools/kiosk_watchdog/service.sh ensure_power_whitelist().)
+            .setOngoing(false)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
 
