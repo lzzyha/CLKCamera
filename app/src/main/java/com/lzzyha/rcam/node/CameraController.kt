@@ -103,6 +103,15 @@ class CameraController(
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val orientation = DeviceOrientation(context)
 
+    init {
+        // Publish the live pose so the UI can rotate its glyphs in place (same source as
+        // the still/record targetRotation, so screen and saved files always agree).
+        orientation.onChanged = { rotation, reliable ->
+            NodeState.deviceRotation.value = rotation
+            NodeState.deviceReliable.value = reliable
+        }
+    }
+
     @Volatile
     var settings: NodeSettings = NodeSettings()
 
@@ -191,6 +200,10 @@ class CameraController(
     var uhdPinned: Boolean = false
         private set
 
+    /** Lens that was live before the 4K pin, restored verbatim on unpin (0.6x comes back). */
+    @Volatile
+    private var preUhdLensIndex: Int = -1
+
     private fun wantsUhd(): Boolean = settings.videoQuality.uppercase() == "UHD"
 
     /** Index of a rear lens that can actually encode UHD, or null if none can. */
@@ -217,6 +230,7 @@ class CameraController(
             val idx = findUhdLensIndex() ?: return false
             uhdLensIndex = idx
             if (lensIndex != idx) {
+                preUhdLensIndex = lensIndex
                 lensIndex = idx
                 effectiveZoom = effectiveZoom.coerceAtLeast(1f)
                 zoomChangedAt = SystemClock.elapsedRealtime()
@@ -232,7 +246,10 @@ class CameraController(
         uhdPinned = false
         uhdLensIndex = null
         val list = cameraInfos()
-        val restored = savedLensIndex(list.size)
+        // Prefer the lens that was live before the pin: the goodLens preference can have
+        // been overwritten by the pinned main lens meanwhile, which would leave 0.6x gone.
+        val restored = preUhdLensIndex.takeIf { it in list.indices } ?: savedLensIndex(list.size)
+        preUhdLensIndex = -1
         val changed = lensIndex != restored
         lensIndex = restored
         zoomChangedAt = SystemClock.elapsedRealtime()
@@ -525,8 +542,7 @@ class CameraController(
         // Lying flat makes the accelerometer useless, so fall back to how the UI is rotated.
         val chosen = if (orientation.reliable) device else displayRotation().takeIf { it >= 0 } ?: device
         val mirror = currentInfo()?.let { facing(it) == CameraSelector.LENS_FACING_FRONT } == true
-        val oriented = if (mirror) OrientationMath.mirror(chosen) else chosen
-        return DeviceOrientation.surfaceRotation((oriented + 3) % 4)
+        return DeviceOrientation.surfaceRotation(OrientationMath.captureTargetRotation(chosen, mirror))
     }
 
     private fun displayRotation(): Int = runCatching {
@@ -612,6 +628,12 @@ class CameraController(
         val src = runCatching { BitmapFactory.decodeFile(target.absolutePath) }.getOrNull() ?: return
         try {
             val matrix = Matrix()
+            // ★ Flip the RAW buffer first (undo the HAL mirror in sensor space), THEN apply
+            // the EXIF rotation to display space. The old order (rotate, then flip
+            // horizontally in display space) only worked for 0°/180°: for a quarter turn the
+            // mirrored axis becomes vertical, so a horizontal flip left the still upside
+            // down. Portrait placements (targetRotation 90/270) hit exactly that case.
+            matrix.postScale(-1f, 1f)
             when (orientation) {
                 android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                 android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
@@ -627,8 +649,6 @@ class CameraController(
                 }
                 android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             }
-            // Undo the HAL mirroring in display space, after the EXIF rotation.
-            matrix.postScale(-1f, 1f)
             val fixed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
             try {
                 val tmp = File(target.parentFile, target.name + ".flip")

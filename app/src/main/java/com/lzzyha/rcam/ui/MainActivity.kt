@@ -31,6 +31,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.lzzyha.rcam.R
 import com.lzzyha.rcam.core.WebPresence
 import com.lzzyha.rcam.node.NodeState
+import com.lzzyha.rcam.node.OrientationMath
 import com.lzzyha.rcam.node.Prefs
 import com.lzzyha.rcam.service.CameraServerService
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +74,12 @@ class MainActivity : ComponentActivity() {
     private var shutterCaptionHide: Runnable? = null
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
+    private lateinit var tuneLabel: TextView
+    // Clockwise rotation (0/90/180/270) applied to readable content (icons + labels) so
+    // they stay upright while every control keeps its landscape position. See
+    // OrientationMath.contentRotationFor().
+    private var uiContentDeg: Float = 0f
+    private var uiContentRotation: Int = -1
     private lateinit var galleryThumb: ImageView
     private lateinit var flashView: View
     private var lastPhotoTick = 0
@@ -480,6 +487,11 @@ class MainActivity : ComponentActivity() {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(0, 0, 0, 0)
+            isClickable = true
+            setOnClickListener { showInfo(true) }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (uiContentDeg == 90f || uiContentDeg == 270f) placeIpView()
+            }
         }
         val statusColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -504,9 +516,11 @@ class MainActivity : ComponentActivity() {
             addView(lampRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
-            addView(ipView, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(2) })
+            // Placeholder keeps the bar's height/scrim identical now that ipView lives in
+            // the layer (so its portrait column can extend past the bar without clipping).
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(1), dp(15)).apply {
+                topMargin = dp(2)
+            })
         }
         // weight=1 pushes the torch/tune keys to the right edge (user request).
         topBar.addView(statusColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -535,12 +549,13 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             applyRipple(this)
         }
+        tuneLabel = text("调校", 10f, true, Gravity.CENTER).apply {
+            setTextColor(Color.WHITE)
+            includeFontPadding = false
+            setPadding(0, 0, 0, 0)
+        }
         tuneButton.addView(
-            text("调校", 10f, true, Gravity.CENTER).apply {
-                setTextColor(Color.WHITE)
-                includeFontPadding = false
-                setPadding(0, 0, 0, 0)
-            },
+            tuneLabel,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
         topBar.addView(tuneButton, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
@@ -552,6 +567,19 @@ class MainActivity : ComponentActivity() {
         layer.addView(
             topBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
+        )
+        // IP:port line: same slot it occupied inside the top bar (left 10dp, below the
+        // 36dp lamp row), but parented to the full-screen layer so the vertical column
+        // used in portrait is never clipped by the bar's bounds.
+        layer.addView(
+            ipView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                leftMargin = dp(10)
+                topMargin = dp(46)
+            },
         )
 
         // Fixed 36dp height = the lamp/key circles, so vertical centering is exact:
@@ -708,14 +736,23 @@ class MainActivity : ComponentActivity() {
         }
         for (i in modeLabels.indices) {
             // 75% scale: cell 80x40 -> 60x30 design dp, label 13sp -> 10sp.
+            // The cell stays a fixed unrotated 60x30 touch target; only the inner label
+            // rotates in place for portrait placements, so the indicator geometry holds.
             val tv = text(modeLabels[i], 10f, true, Gravity.CENTER).apply {
                 includeFontPadding = false
                 setPadding(0, 0, 0, 0)
+                rotation = uiContentDeg
+            }
+            val cell = FrameLayout(this).apply {
                 isClickable = true
                 setOnClickListener { selectMode(modeValues[i]) }
+                addView(tv, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ))
             }
             modeViews.add(tv)
-            modeRow.addView(tv, LinearLayout.LayoutParams(dp(60), dp(30)))
+            modeRow.addView(cell, LinearLayout.LayoutParams(dp(60), dp(30)))
         }
         modeStrip.addView(modeRow, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -907,6 +944,8 @@ class MainActivity : ComponentActivity() {
                     // into two lines ("0.6" / "x"). One line, no wrap.
                     maxLines = 1
                     setSingleLine(true)
+                    // Square round pill: rotating it for portrait keeps the same footprint.
+                    rotation = uiContentDeg
                 }
                 val chip = FrameLayout(this).apply {
                     isClickable = true
@@ -945,6 +984,67 @@ class MainActivity : ComponentActivity() {
 
     private fun formatZoom(value: Float): String =
         if (value == value.toInt().toFloat()) "${value.toInt()}x" else String.format(java.util.Locale.US, "%.1fx", value)
+
+    /**
+     * Placement-aware viewfinder. Every button and hint keeps its landscape anchor and
+     * size; only the readable content (glyphs, labels, readouts) is rotated in place so it
+     * stays upright when the camera is held vertically (or upside down). The mode strip
+     * and its sliding indicator are deliberately NOT rotated or rescaled — only the
+     * three labels inside the cells turn.
+     */
+    private fun applyUiOrientation(rotation: Int, reliable: Boolean) {
+        // Lying flat gives a meaningless roll: keep the last good pose instead of flipping.
+        if (!reliable) return
+        if (rotation == uiContentRotation) return
+        uiContentRotation = rotation
+        val deg = OrientationMath.contentRotationFor(rotation)
+        uiContentDeg = deg
+        uiTrace("ui orient: device=$rotation -> glyphs ${deg.toInt()}°")
+        rotateReadableContent(deg)
+    }
+
+    private fun rotateReadableContent(deg: Float) {
+        if (::serviceIcon.isInitialized) serviceIcon.rotation = deg
+        if (::remoteIcon.isInitialized) remoteIcon.rotation = deg
+        if (::webIcon.isInitialized) webIcon.rotation = deg
+        if (::ipView.isInitialized) placeIpView()
+        if (::torchGlyph.isInitialized) torchGlyph.rotation = deg
+        if (::tuneLabel.isInitialized) tuneLabel.rotation = deg
+        if (::batteryIcon.isInitialized) batteryIcon.rotation = deg
+        if (::batteryText.isInitialized) batteryText.rotation = deg
+        if (::shutterLabel.isInitialized) shutterLabel.rotation = deg
+        for (v in modeViews) v.rotation = deg
+        if (::zoomRow.isInitialized) {
+            for (i in 0 until zoomRow.childCount) {
+                ((zoomRow.getChildAt(i) as? android.view.ViewGroup)?.getChildAt(0))?.rotation = deg
+            }
+        }
+    }
+
+    /**
+     * The IP:port line is much wider than tall, so a plain centre-pivot quarter turn would
+     * land it on top of the lamp circles (and get clipped by the bar). For ±90° rotate it
+     * around its own centre and slide the resulting vertical column just past the original
+     * box: top edge stays on the original line, clear of the lamps and the album stack.
+     */
+    private fun placeIpView() {
+        if (ipView.width == 0 || ipView.height == 0) return
+        val w = ipView.width.toFloat()
+        val h = ipView.height.toFloat()
+        val deg = uiContentDeg
+        ipView.pivotX = w / 2f
+        ipView.pivotY = h / 2f
+        ipView.rotation = deg
+        if (deg == 90f || deg == 270f) {
+            val targetLeft = ipView.left + w + dp(4)
+            val targetTop = ipView.top
+            ipView.translationX = targetLeft + h / 2f - (ipView.left + w / 2f)
+            ipView.translationY = targetTop + w / 2f - (ipView.top + h / 2f)
+        } else {
+            ipView.translationX = 0f
+            ipView.translationY = 0f
+        }
+    }
 
     // ---------------------------------------------------------------- capture mode (iPhone-style)
 
@@ -1677,6 +1777,17 @@ class MainActivity : ComponentActivity() {
                 launch { NodeState.bleOn.collect { render() } }
                 launch { NodeState.bleError.collect { render() } }
                 launch { NodeState.remoteCount.collect { render() } }
+                launch {
+                    NodeState.deviceRotation.collect { rot ->
+                        if (rot >= 0) applyUiOrientation(rot, NodeState.deviceReliable.value)
+                    }
+                }
+                launch {
+                    NodeState.deviceReliable.collect { rel ->
+                        val rot = NodeState.deviceRotation.value
+                        if (rot >= 0) applyUiOrientation(rot, rel)
+                    }
+                }
                 launch {
                     NodeState.notice.collect { msg ->
                         // Only the real cover UI consumes notices; the parked inner

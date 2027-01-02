@@ -99,6 +99,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - **Everything doubled in size**: the original 11–15sp type was unreadable on this panel. All chrome goes through the `UiToken.SCALE = 2f` funnel.
 - **All text in pixel units**, never SP — otherwise the system `font_scale=1.88` scales it a second time and lines wrap/overflow.
 - **The whole UI is rotated 180°**: the panel's natural landscape orientation is 180° away from how the folded phone is held, so the root is flipped and text, buttons and preview turn together.
+- **Placement-aware glyphs (landscape / portrait, 2027-01-02 evening)**: every button and hint keeps its **exact position and size**; only readable content (icons + text) rotates in place by 0/90/180/270° with the device pose: the three top-left lamp glyphs, the `IP:port` line, the mode-strip labels 延时 / 视频 / 照片, the torch glyph, 调校, zoom-pill labels, the battery icon + percentage and the caption above the shutter. **Mode-strip cells, the glass capsule and the amber slider keep their size, position and slide animation — only the label text turns.** Lying flat (meaningless roll) keeps the previous pose instead of flipping back and forth.
 - **No Toasts**: a Toast is its own window and does not inherit the root's 180° rotation, so it appeared upside down. Replaced by an in-view notice that fades out after 2.2s.
 - Self-drawn vector icons, no bitmap assets, crisp at any density.
 
@@ -128,6 +129,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - A 28dp square label box keeps "0.6x" on one line and stops the circular background from becoming an oval.
 - 32dp design touch target (=64px) with a smaller visible circle — the finger never misses, yet it looks compact.
 - 0.6x disappears automatically at 4K (the logical camera carrying the ultra-wide only reaches FHD) and returns when switching back to FHD.
+- **If both 0.6x and 1x are missing**: check the tuning sheet's quality — it is probably still on 4K (UHD), whose policy pins the main lens (zoomMin = 1, only one step left so the whole stack hides). Switching back to 1080p / 720p restores both pills. On 2027-01-02 evening the device was put back on 1080p and the "lens memory overwritten by the main lens while pinned, stays on main after FHD" bug was fixed (`preUhdLensIndex` restore).
 
 ### 5.5 Bottom-left battery
 
@@ -189,12 +191,13 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - Recycle bin: delete one own photo and one foreign photo → 回收站 shows 2 items → restore one via its cell and the other via 恢复全部 → files and gallery rows are back and the bin reads 0; delete two again → 清空 with two-step confirm → payloads and index are gone (measured 2027-01-02).
 - Pressing the shutter on the web page makes the cover screen flash and the shutter key bounce.
 - The cover layout matches §5: lamps and keys the same size on the same top line, REC centred between lamps and torch without overlap, strip + shutter centred as one group at the bottom, zoom pills stacked on the right, a white four-segment battery whose centreline matches the strip, album stack mid-left.
+- **Placement-aware glyphs (verified 2027-01-02)**: at the standard landscape pose everything stays at 0°; for upside-down portrait, portrait and upside-down landscape every button, slider and capsule keeps its exact pixel position and size while only the icons and labels named in §5.1 turn 0/90/180/270°; the vertical IP column is complete, never clipped by the bar and never overlaps the lamps or album stack. Photo targetRotation maps 2/3/1/0 for the four poses and every still comes out upright and unmirrored (`clk_proto_rot` injection used for the test, hook since removed).
 - Binding one camera produces one row; re-binding from another phone does not duplicate it.
 - Returning to the Mini Program after 10 seconds in the background reconnects and re-enables the buttons; until then they are greyed out.
 - Stop recording to ready-to-record again in under a second.
 - Toggling the service off and on does not ANR.
 - After a reboot (once root is restored) the device boots straight into the cover viewfinder and the inner copy never steals focus.
-- **40 JVM unit tests green** (ApiRoutes 28 + BleProtocol 7 + OrientationMath 5); all three repositories build (iOS via CI).
+- **42 JVM unit tests green** (ApiRoutes 28 + BleProtocol 7 + OrientationMath 7); all three repositories build (iOS via CI).
 
 ## 9. Not done yet
 

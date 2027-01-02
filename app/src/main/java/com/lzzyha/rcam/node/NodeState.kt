@@ -42,4 +42,14 @@ object NodeState {
     /** Node-driven loop recording: active flag + finished segments this run. */
     val loopActive = MutableStateFlow(false)
     val loopSegments = MutableStateFlow(0)
+
+    /**
+     * Device orientation from the accelerometer, -1 until the first sensor reading
+     * (OrientationMath.ROT_* otherwise). Drives the in-place UI glyph rotation and
+     * mirrors the node's photo rotation so the viewfinder matches the saved stills.
+     */
+    val deviceRotation = MutableStateFlow(-1)
+
+    /** False while the device lies nearly flat, where the roll angle is meaningless. */
+    val deviceReliable = MutableStateFlow(true)
 }

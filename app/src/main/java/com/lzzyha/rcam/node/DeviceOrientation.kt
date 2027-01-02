@@ -32,6 +32,18 @@ class DeviceOrientation(context: Context) : OrientationEventListener(context), S
     var reliable: Boolean = true
         private set
 
+    /**
+     * Last reported state: (rotation, reliable). Fires on the sensor thread once the first
+     * orientation reading arrives and on every change, so the UI can rotate its glyphs.
+     */
+    var onChanged: ((rotation: Int, reliable: Boolean) -> Unit)? = null
+
+    private var hasReading = false
+
+    private fun notifyChanged() {
+        onChanged?.invoke(rotation, reliable)
+    }
+
     private val available: Boolean = canDetectOrientation()
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private var gravityZ = 0f
@@ -41,9 +53,11 @@ class DeviceOrientation(context: Context) : OrientationEventListener(context), S
         if (orientation == ORIENTATION_UNKNOWN) return
         sensorDegrees = orientation
         val next = OrientationMath.rotationFor(orientation)
-        if (next != rotation) {
+        if (next != rotation || !hasReading) {
             rotation = next
+            hasReading = true
             android.util.Log.i("RCam-Camera", "orientation: sensor=$orientation -> rotation=$next")
+            notifyChanged()
         }
     }
 
@@ -61,6 +75,7 @@ class DeviceOrientation(context: Context) : OrientationEventListener(context), S
         if (reliable == flat) {
             reliable = !flat
             android.util.Log.i("RCam-Camera", "orientation reliable=$reliable (z=$gravityZ)")
+            if (hasReading) notifyChanged()
         }
     }
 
