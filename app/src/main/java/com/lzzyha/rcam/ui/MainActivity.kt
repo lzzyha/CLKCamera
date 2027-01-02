@@ -67,6 +67,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var shutter: FrameLayout
     private lateinit var shutterGlyph: GlyphView
     private lateinit var shutterLabel: TextView
+    // One-shot caption above the shutter ("保存中" / "已保存"). Takes priority over the
+    // mode caption while alive; see showShutterCaption().
+    private var shutterCaption: String? = null
+    private var shutterCaptionHide: Runnable? = null
     private lateinit var torchButton: FrameLayout
     private lateinit var torchGlyph: GlyphView
     private lateinit var galleryThumb: ImageView
@@ -984,11 +988,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * One-shot caption above the shutter ("保存中" / "已保存"). Shown instead of the
+     * mode caption while alive; [refreshShutterForMode] re-applies it on every redraw and
+     * [hideAfterMs] > 0 puts the mode caption back when the time is up.
+     */
+    private fun showShutterCaption(text: String, hideAfterMs: Long = 0) {
+        if (!::shutterLabel.isInitialized) return
+        shutterCaptionHide?.let { root.removeCallbacks(it) }
+        shutterCaptionHide = null
+        shutterCaption = text
+        shutterLabel.text = text
+        shutterLabel.alpha = 1f
+        if (hideAfterMs > 0) {
+            val r = Runnable {
+                shutterCaption = null
+                shutterCaptionHide = null
+                refreshShutterForMode()
+            }
+            shutterCaptionHide = r
+            root.postDelayed(r, hideAfterMs)
+        }
+    }
+
+    private fun clearShutterCaption() {
+        shutterCaptionHide?.let { root.removeCallbacks(it) }
+        shutterCaptionHide = null
+        shutterCaption = null
+    }
+
+    private fun applyShutterCaption() {
+        val caption = shutterCaption ?: return
+        shutterLabel.text = caption
+        shutterLabel.alpha = 1f
+    }
+
     /** One shutter, three faces: white photo ring / red video dot / amber time-lapse ring. */
     private fun refreshShutterForMode() {
         val recording = NodeState.recording.value
         val tlRunning = captureMode == CaptureMode.TIMELAPSE && intervalRunning()
         val looping = CameraServerService.current?.loopActive() == true
+        // A fleeting caption must never hide a live control such as "停止".
+        if (recording || looping) clearShutterCaption()
         if (looping) {
             shutterGlyph.kind = GlyphView.Kind.STOP
             shutterGlyph.tint = Color.WHITE
@@ -998,6 +1039,7 @@ class MainActivity : ComponentActivity() {
             // just because that was the last mode tapped before the web started a loop.
             if (captureMode != CaptureMode.VIDEO) captureMode = CaptureMode.VIDEO
             refreshModeStrip()
+            applyShutterCaption()
             return
         }
         when {
@@ -1027,6 +1069,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         refreshModeStrip()
+        applyShutterCaption()
     }
 
     private fun onShutterTap() {
@@ -1669,7 +1712,22 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 launch { NodeState.recording.collect { render(); renderRecording() } }
-                launch { NodeState.recordingSaving.collect { render(); renderRecording() } }
+                launch {
+                    var wasSaving = false
+                    NodeState.recordingSaving.collect { saving ->
+                        // Loop recording rolls segment after segment; a caption every few
+                        // seconds would be noise, so it opts out.
+                        if (!NodeState.loopActive.value) {
+                            if (saving) {
+                                showShutterCaption("保存中")
+                            } else if (wasSaving) {
+                                showShutterCaption("已保存", 2000)
+                            }
+                        }
+                        wasSaving = saving
+                        render(); renderRecording()
+                    }
+                }
                 launch {
                     NodeState.intervalActive.collect { active ->
                         if (::intervalBadge.isInitialized) {
@@ -1818,8 +1876,9 @@ class MainActivity : ComponentActivity() {
         // started recordings, which flip NodeState.recording without a local tap).
         refreshShutterForMode()
         // Dim only while the clip is being finalized; taps are ignored in that window.
+        // The label stays bright while it carries the 保存中 caption.
         shutter.alpha = if (saving) 0.45f else 1f
-        shutterLabel.alpha = if (saving) 0.45f else 1f
+        shutterLabel.alpha = if (saving && shutterCaption == null) 0.45f else 1f
 
         if (recording) {
             if (!recTicking) {
@@ -1925,14 +1984,21 @@ class MainActivity : ComponentActivity() {
             return
         }
         capturing = true
+        // 保存中 shows up only when the shot actually takes a while (12 MP capture plus
+        // the un-mirror re-encode can run past half a second); a fast shot goes straight
+        // to 已保存.
+        val slow = Runnable { if (capturing) showShutterCaption("保存中") }
+        root.postDelayed(slow, 300)
         lifecycleScope.launch {
             val entry = withContext(Dispatchers.IO) { service.takePhoto() }
+            root.removeCallbacks(slow)
             capturing = false
             if (entry != null) {
-                toast("已保存 ${entry.name}")
+                showShutterCaption("已保存", 2000)
                 refreshThumb()
             } else {
                 val reason = NodeState.error.value.ifBlank { "录像中不能拍照，或相机忙" }
+                showShutterCaption("保存失败", 2000)
                 toast("拍照失败：$reason")
             }
         }
@@ -1954,11 +2020,14 @@ class MainActivity : ComponentActivity() {
             NodeState.recording.value = false
         }
         lifecycleScope.launch {
-            val started = withContext(Dispatchers.IO) { service.toggleRecording() }
             if (stopping) {
+                // Stop explicitly: NodeState.recording was just cleared for instant
+                // feedback, so a state-driven toggle would start a second clip.
+                withContext(Dispatchers.IO) { service.stopRecording() }
+                // The 已保存 caption is raised by the recordingSaving collector once the
+                // clip is really finalized; no black toast any more.
                 refreshThumb()
-                toast("录像已保存")
-            } else if (started) {
+            } else if (withContext(Dispatchers.IO) { service.startRecording() }) {
                 toast("开始录像")
             } else {
                 toast("录像没启动起来")
@@ -2007,14 +2076,6 @@ class MainActivity : ComponentActivity() {
         shutter.scaleY = 0.88f
         shutter.animate().scaleX(1f).scaleY(1f).setDuration(240)
             .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
-
-        // A short "已拍照" is more legible than a bare flash when you're across the room.
-        // Restore via refreshShutterForMode so video/time-lapse faces stay correct.
-        shutterLabel.text = "已拍照"
-        lifecycleScope.launch {
-            kotlinx.coroutines.delay(1200)
-            refreshShutterForMode()
-        }
     }
 
     private fun refreshThumb() {

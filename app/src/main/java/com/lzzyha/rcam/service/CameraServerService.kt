@@ -69,20 +69,17 @@ class CameraServerService : LifecycleService() {
         runCatching { backend?.updateSettings(settings) }
     }
 
-    fun toggleRecording(): Boolean {
-        val node = backend ?: return false
-        return runCatching {
-            // Judge by the user-visible recording state, not the raw HAL flag: the
-            // pre-record buffer also sets isRecording while merely standing by.
-            if (com.lzzyha.rcam.node.NodeState.recording.value) {
-                node.stopRecording()
-                false
-            } else {
-                node.startRecording()
-                true
-            }
-        }.getOrDefault(false)
-    }
+    /**
+     * Explicit start/stop for the in-app shutter. A toggle that re-reads
+     * [com.lzzyha.rcam.node.NodeState.recording] cannot work here: the UI clears that
+     * flag first for instant feedback, so the service would see "not recording" and
+     * start a second clip instead of stopping the running one (measured 2027-01-02:
+     * tapping 停止 spawned a 60 s recording). HTTP and BLE already call
+     * backend.startRecording()/stopRecording() directly; the cover UI does the same now.
+     */
+    fun startRecording(): Boolean = runCatching { backend?.startRecording() == true }.getOrDefault(false)
+
+    fun stopRecording(): MediaEntry? = runCatching { backend?.stopRecording() }.getOrNull()
 
     fun switchLens(): String = runCatching { backend?.cameraState()?.switchLens() ?: "" }.getOrDefault("")
 

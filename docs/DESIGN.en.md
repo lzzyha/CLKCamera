@@ -188,7 +188,7 @@ Three status lamps top-left on the cover screen (service / remote / web) + an `I
 When a remote pressed the shutter, nothing moved on the camera screen, so anyone standing next to it could not tell whether the shot happened. A very small broadcast fixes it:
 
 - `CameraNodeBackend.capturePhoto()` increments `NodeState.photoTick` on entry; the on-device button, HTTP and BLE all pass through it.
-- The preview screen polls the counter every **120ms** and on change plays: a white overlay at alpha 0.55 fading out over 400ms; the shutter key springing from 0.88× over 240ms with `OvershootInterpolator(2.5)`; the caption reading "已拍照" for 1.2 seconds, then restoring per the current mode.
+- The preview screen polls the counter every **120ms** and on change plays: a white overlay at alpha 0.55 fading out over 400ms; the shutter key springing from 0.88× over 240ms with `OvershootInterpolator(2.5)`. **Save feedback moved above the shutter (2027-01-02 evening)**: no black 已保存 toast and no 1.2 s 已拍照 caption any more; photos and video show 保存中 above the shutter when finalizing takes >0.3 s, then 已保存 for 2 s before the mode caption returns; a failed photo shows 保存失败; loop recording opts out. The `shutterCaption` overrides the mode caption (停止/开始) and is cleared as soon as recording or looping starts.
 - The white layer covers the viewfinder only, never the top status or bottom controls, so the whole screen does not blink.
 
 ### 2.11 Cover-screen UI implementation (maps to requirements §5)

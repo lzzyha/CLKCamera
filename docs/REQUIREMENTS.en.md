@@ -151,8 +151,8 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 
 ### 5.7 Feedback
 
-- **A shutter from any source must give feedback**: a white flash over the viewfinder (never over the controls), the shutter key bouncing, and the caption reading "已拍照". Someone standing next to the camera must be able to tell the shot happened.
-- In-view notices replace Toasts (see 5.1); "start recording", "video saved", "saved IMG_…" must all read upright.
+- **A shutter from any source must give feedback**: a white flash over the viewfinder (never over the controls), the shutter key bouncing; a completed shot shows 已保存 above the shutter for 2 s (保存中 first when saving is slow) — no black 已保存 toast any more. Someone standing next to the camera must be able to tell the shot happened.
+- In-view notices replace Toasts (see 5.1); 已保存 style feedback now lives above the shutter instead of in a notice.
 
 ## 6. Non-functional requirements
 
@@ -187,7 +187,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - Multi-select download yields one zip; deleting also removes the system-gallery copy.
 - Tapping the album stack opens the in-app gallery (whole device gallery, newest first) → tap for the viewer, swipe for prev/next, back to grid → 选择 or long-press to multi-select → two-step delete → back to the viewfinder, never leaving the app.
 - Recycle bin: delete one own photo and one foreign photo → 回收站 shows 2 items → restore one via its cell and the other via 恢复全部 → files and gallery rows are back and the bin reads 0; delete two again → 清空 with two-step confirm → payloads and index are gone (measured 2027-01-02).
-- Pressing the shutter on the web page makes the cover screen flash, the shutter key bounce, and the caption read "已拍照".
+- Pressing the shutter on the web page makes the cover screen flash and the shutter key bounce.
 - The cover layout matches §5: lamps and keys the same size on the same top line, REC centred between lamps and torch without overlap, strip + shutter centred as one group at the bottom, zoom pills stacked on the right, a white four-segment battery whose centreline matches the strip, album stack mid-left.
 - Binding one camera produces one row; re-binding from another phone does not duplicate it.
 - Returning to the Mini Program after 10 seconds in the background reconnects and re-enables the buttons; until then they are greyed out.
