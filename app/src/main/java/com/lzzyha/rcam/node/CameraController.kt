@@ -361,7 +361,21 @@ class CameraController(
         torchOn = on
         val ok = runCatching { camera?.cameraControl?.enableTorch(on) }.isSuccess
         if (!ok) torchOn = false
+        // The vivo HAL refuses to hold FLASH_MODE_TORCH in the camera session: it lights
+        // for one frame and the next repeating request resets flashMode to 0 (verified in
+        // Camera3-Device logs). CameraManager.setTorchMode also fails (camera in use).
+        // The superxflip_cover module's torch-watch.sh drives the LED directly via sysfs
+        // and watches this flag; re-write it in bindLocked too so a rebind cannot lose it.
+        writeTorchFlag(on)
         return ok
+    }
+
+    /** Signal file read by the root watcher; lives in the app's own external files dir. */
+    private fun writeTorchFlag(on: Boolean) {
+        runCatching {
+            java.io.File(context.getExternalFilesDir(null), "torch_on")
+                .writeText(if (on) "1" else "0")
+        }
     }
 
     fun isTorchOn(): Boolean = torchOn
@@ -939,6 +953,12 @@ class CameraController(
             if (kotlin.math.abs(effectiveZoom - 1f) > 0.01f) {
                 runCatching { camera?.cameraControl?.setZoomRatio(effectiveZoom) }
             }
+            // A fresh Camera object also drops the torch while the torchOn flag stays true,
+            // leaving the UI amber and the LED dark. Re-apply it on every new Camera.
+            if (torchOn) {
+                runCatching { camera?.cameraControl?.enableTorch(true) }
+                writeTorchFlag(true)
+            }
         }
         applySceneControls()
         boundUseCases.clear()
@@ -970,6 +990,14 @@ class CameraController(
             builder.setCaptureRequestOption(
                 android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE,
                 awbModeOf(settings.whiteBalance),
+            )
+            // The interop override wins over CameraX's own FLASH_MODE. Without explicitly
+            // carrying the torch here, enableTorch() lights the LED for one frame and the
+            // next repeating request resets flashMode to 0 (seen in Camera3-Device logs).
+            builder.setCaptureRequestOption(
+                android.hardware.camera2.CaptureRequest.FLASH_MODE,
+                if (torchOn) android.hardware.camera2.CameraMetadata.FLASH_MODE_TORCH
+                else android.hardware.camera2.CameraMetadata.FLASH_MODE_OFF,
             )
             control.setCaptureRequestOptions(builder.build())
         }
