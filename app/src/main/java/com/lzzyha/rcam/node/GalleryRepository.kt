@@ -29,6 +29,13 @@ class GalleryRepository(private val context: Context, private val thumbDir: File
         const val PREFIX = "ms_"
         private const val IMAGE = MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toLong()
         private const val VIDEO = MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toLong()
+
+        /** MediaStore uri for an id produced by this repository (null for anything else). */
+        fun contentUri(id: String): Uri? {
+            if (!id.startsWith(PREFIX)) return null
+            val raw = id.removePrefix(PREFIX).toLongOrNull() ?: return null
+            return ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), raw)
+        }
     }
 
     private val collection: Uri = MediaStore.Files.getContentUri("external")

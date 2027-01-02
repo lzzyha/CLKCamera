@@ -25,21 +25,17 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.lzzyha.rcam.R
-import com.lzzyha.rcam.core.MediaEntry
 import com.lzzyha.rcam.core.WebPresence
-import com.lzzyha.rcam.node.GalleryPublisher
 import com.lzzyha.rcam.node.NodeState
 import com.lzzyha.rcam.node.Prefs
 import com.lzzyha.rcam.service.CameraServerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
  * Two screens in one activity:
@@ -52,6 +48,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var root: FrameLayout
     private lateinit var cameraLayer: View
     private lateinit var infoLayer: View
+    private lateinit var galleryPanel: GalleryPanel
     private lateinit var previewView: PreviewView
 
     // Top-left status lamps: service / BLE remote / web console. Colored when live,
@@ -171,6 +168,7 @@ class MainActivity : ComponentActivity() {
                     return
                 }
                 when {
+                    galleryPanel.handleBack() -> Unit   // viewer → select mode → gallery closed
                     settingsBackdrop.visibility == View.VISIBLE -> settingsBackdrop.visibility = View.GONE
                     infoLayer.visibility == View.VISIBLE -> showInfo(false)
                     evPanel.visibility == View.VISIBLE -> hideEvPanel()
@@ -311,6 +309,13 @@ class MainActivity : ComponentActivity() {
         )
         root.addView(
             infoLayer,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        // In-app gallery (replaces the hop into the system gallery app). Sits above the
+        // info card; in-view notices are added to root later, so they stay on top.
+        galleryPanel = GalleryPanel(this) { message -> toast(message) }
+        root.addView(
+            galleryPanel.root,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
         // Landscape is locked to the cover panel's natural orientation (display rotation 0),
@@ -621,7 +626,6 @@ class MainActivity : ComponentActivity() {
             clipToPadding = false
             isClickable = true
             setOnClickListener { openGalleryApp() }
-            setOnLongClickListener { openLastMedia(); true }
         }
         // Thumb 52→44 design dp (=88px at 2x): the doubled shutter column needs the
         // width; the stack sheets keep their offset so it still reads as an album.
@@ -2017,62 +2021,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Package of the system gallery app, or null when the device has none. */
-    private fun galleryPackage(): String? = runCatching {
-        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)
-            .resolveActivity(packageManager)?.packageName
-    }.getOrNull()
-
-    /** Opens the phone's own gallery app (album list), not a single-item viewer. */
+    /**
+     * Opens the in-app gallery panel (grid, viewer, multi-select delete). Replaces the
+     * old hop into the system gallery app, which left the kiosk viewfinder behind with
+     * no clean way back. Other overlays are dismissed first so only one covers the
+     * preview at a time.
+     */
     private fun openGalleryApp() {
-        val gallery = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)
-        val browse = Intent(Intent.ACTION_VIEW).apply {
-            type = "image/*"
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        val target = when {
-            gallery.resolveActivity(packageManager) != null -> gallery
-            browse.resolveActivity(packageManager) != null -> browse
-            else -> null
-        }
-        if (target == null) {
-            // No gallery app at all: at least show the newest shot in a viewer.
-            lifecycleScope.launch {
-                val entry = withContext(Dispatchers.IO) { CameraServerService.current?.lastMedia() }
-                if (entry != null) openLastMedia() else toast("这台设备没有图库应用")
-            }
-            return
-        }
-        runCatching { startActivity(target) }.onFailure { toast("打不开图库") }
-    }
-
-    private fun openLastMedia() {
-        lifecycleScope.launch {
-            val entry: MediaEntry? = withContext(Dispatchers.IO) { CameraServerService.current?.lastMedia() }
-            if (entry == null) {
-                openGalleryApp()
-                return@launch
-            }
-            val file: File? = withContext(Dispatchers.IO) { CameraServerService.current?.mediaFileOf(entry) }
-            if (file == null || !file.exists()) {
-                toast("文件读不到")
-                return@launch
-            }
-            // Prefer the MediaStore copy: handing its uri to ACTION_VIEW opens the
-            // system gallery (相册) on that shot instead of a one-off viewer.
-            val published = withContext(Dispatchers.IO) { GalleryPublisher.find(this@MainActivity, entry.name) }
-            val uri = published
-                ?: FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, if (entry.type == "video") "video/*" else "image/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            // Pin it to the gallery app so we don't get a "open with" chooser.
-            val pkg = galleryPackage()
-            val direct = if (pkg != null) Intent(intent).setPackage(pkg) else null
-            val target = if (direct != null && direct.resolveActivity(packageManager) != null) direct else intent
-            runCatching { startActivity(target) }.onFailure { toast("没有能打开它的应用") }
-        }
+        if (settingsBackdrop.visibility == View.VISIBLE) settingsBackdrop.visibility = View.GONE
+        if (infoLayer.visibility == View.VISIBLE) showInfo(false)
+        if (evPanel.visibility == View.VISIBLE) hideEvPanel()
+        galleryPanel.open()
     }
 
     // ---------------------------------------------------------------- helpers

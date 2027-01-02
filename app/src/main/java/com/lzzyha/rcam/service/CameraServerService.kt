@@ -97,6 +97,26 @@ class CameraServerService : LifecycleService() {
 
     fun mediaThumbOf(entry: MediaEntry): File? = runCatching { backend?.mediaThumb(entry.id) }.getOrNull()
 
+    // ---- in-app gallery (GalleryPanel): list, open-by-uri, delete ----
+
+    fun listMedia(offset: Int, limit: Int): Pair<Int, List<MediaEntry>> =
+        runCatching { backend?.listMedia(offset, limit) }.getOrNull() ?: (0 to emptyList())
+
+    /**
+     * Uri the gallery can decode/render: a MediaStore content uri for system items,
+     * a FileProvider uri for our own captures (also when the gallery permission is off).
+     */
+    fun mediaUri(entry: MediaEntry): android.net.Uri? {
+        com.lzzyha.rcam.node.GalleryRepository.contentUri(entry.id)?.let { return it }
+        val file = mediaFileOf(entry) ?: return null
+        return runCatching {
+            androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", file)
+        }.getOrNull()
+    }
+
+    fun deleteMedia(entry: MediaEntry): Boolean =
+        runCatching { backend?.deleteMedia(entry.id) ?: false }.getOrDefault(false)
+
     fun lensCount(): Int = runCatching { backend?.cameraState()?.lensCount() ?: 0 }.getOrDefault(0)
 
     fun zoomRange(): Pair<Float, Float>? = runCatching { backend?.cameraState()?.zoomRange() }.getOrNull()

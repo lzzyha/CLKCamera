@@ -54,7 +54,8 @@ The three remotes are not substitutes. The web page is zero-install, the Mini Pr
 7. **Time-lapse.** 2/5/10/30s intervals with an on-screen counter badge; tap the badge to stop. **Never auto-starts on boot** — it only resumes if the user left it running.
 8. **Loop recording.** Fixed segments (1/3/5 min) plus a storage budget (1/2/4/8 GB), oldest overwritten when full. Loop segments are not published to the system gallery (they would flood it with soon-evicted files).
 9. **Album.** Newest first, thumbnails, original download, delete. Deleting must also remove the system-gallery copy, leaving no broken entries. The web view must show the **whole device gallery** — pre-existing photos, screenshots, downloads and videos, not only what this app captured.
-10. **Delete boundary.** Media captured by this app can be deleted (including the system-gallery copy). Anything else is view/download only; deleting it must say to do so on the phone.
+   **In-app gallery (2027-01-02).** Tapping the album stack on the cover opens a gallery inside this app instead of hopping to the system gallery: a 3-column grid of big cells for the whole device gallery (same source as the web album, video cells show a duration badge); tap for a full-screen viewer (photos, videos loop-play), swipe left/right for prev/next, back returns to the grid; 选择 or long-press enters multi-select (check circle + amber ring) with select-all/deselect-all; delete is two-step (删除 n → 确认删除 n, auto-reverts after 3 s) and updates grid and count immediately. Items not captured by this app fall back to the system delete-consent dialog when a direct delete is refused.
+10. **Delete boundary.** Over the web/HTTP API, media captured by this app can be deleted (including the system-gallery copy); anything else is view/download only and deletion says to do so on the phone. The on-device in-app gallery is not bound by this limit (see item 9).
 11. **Network.** Own hotspot, or share a router with the phone. The screen must show the current IP and port.
 12. **Pairing and auth.** One scan pairs the device and returns a long-lived token; wrong PINs are rate-limited; tokens can be revoked and rotated.
 13. **Two control channels.** HTTP for the web page and the native app; BLE for the Mini Program (which cannot reach LAN HTTP — see the design doc).
@@ -119,7 +120,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - **The shutter sits to the right of the strip**, 12dp gap, **the same height as the strip** (36dp button = 30dp cell + 2×3dp padding), 30dp glyph.
 - **The shutter caption goes above the button** (explicit user request): "stop" while recording, "stop loop" while looping, "start" for an idle time-lapse.
 - **One shutter, three faces**: photo = white ring; video = red dot; time-lapse = amber ring; running = solid red with a white STOP square.
-- **The album thumbnail stack floats mid-left, vertically centred** (not bottom-left — that corner belongs to the battery). Tap opens the album, long-press opens the most recent item.
+- **The album thumbnail stack floats mid-left, vertically centred** (not bottom-left — that corner belongs to the battery). Tap opens the in-app gallery (no more hop to the system gallery; long-press removed).
 
 ### 5.4 Right-hand zoom corridor
 
@@ -184,6 +185,7 @@ The cover panel is only **682×422** at density 160 (1dp≈1px), and the whole d
 - Switching to 0.6x yields a real ultra-wide picture (single-frame mean luma ≈ 97–145, **not 0**); 1x narrows the field of view.
 - 4032×3024 stills; 4K recording starts and stops and returns to `idle`; loop 10s × 2 segments and time-lapse 2s × 3 shots both work; a photo succeeds right after stopping a loop.
 - Multi-select download yields one zip; deleting also removes the system-gallery copy.
+- Tapping the album stack opens the in-app gallery (whole device gallery, newest first) → tap for the viewer, swipe for prev/next, back to grid → 选择 or long-press to multi-select → two-step delete → back to the viewfinder, never leaving the app.
 - Pressing the shutter on the web page makes the cover screen flash, the shutter key bounce, and the caption read "已拍照".
 - The cover layout matches §5: lamps and keys the same size on the same top line, REC centred between lamps and torch without overlap, strip + shutter centred as one group at the bottom, zoom pills stacked on the right, a white four-segment battery whose centreline matches the strip, album stack mid-left.
 - Binding one camera produces one row; re-binding from another phone does not duplicate it.

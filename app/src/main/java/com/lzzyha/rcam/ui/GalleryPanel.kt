@@ -1,0 +1,842 @@
+package com.lzzyha.rcam.ui
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.text.TextUtils
+import android.util.LruCache
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.VideoView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import com.lzzyha.rcam.core.MediaEntry
+import com.lzzyha.rcam.service.CameraServerService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * In-app gallery for the cover panel, replacing the hop into the system gallery app:
+ *
+ *  - big-cell grid (3 columns) of the whole device gallery (photos + videos via the same
+ *    MediaStore source the web album uses; falls back to our own captures when the
+ *    media permission is off);
+ *  - tap a cell → full-screen viewer, swipe left/right for prev/next, 返回 (or the
+ *    back gesture) closes it;
+ *  - 选择 → multi-select, 全选, 删除 (two-step confirm); items we do not own in
+ *    MediaStore go through the system delete-consent dialog;
+ *  - long-press a cell → jump straight into select mode with that item checked.
+ *
+ * Lives inside MainActivity's rotated root, so every coordinate/text follows the same
+ * 2x design scale and 180° compensation as the viewfinder chrome.
+ */
+internal class GalleryPanel(
+    private val activity: ComponentActivity,
+    private val notice: (String) -> Unit,
+) {
+    /** Result of the system delete-consent dialog (only for MediaStore rows we do not own). */
+    private val deleteConsentLauncher = activity.registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val targets = pendingConsent
+        pendingConsent = emptyList()
+        if (targets.isEmpty()) return@registerForActivityResult
+        if (result.resultCode == Activity.RESULT_OK) {
+            removeEntries(targets.map { it.id }.toSet())
+            notice("已删除 ${targets.size} 项")
+        } else {
+            notice("未删除")
+        }
+    }
+    private var pendingConsent: List<MediaEntry> = emptyList()
+
+    // ---------------------------------------------------------------- state
+
+    private var entries = ArrayList<MediaEntry>()
+    private var selected = LinkedHashSet<String>()
+    private var selectMode = false
+    private var confirmDelete = false
+    private var loaded = false
+    private var loadJob: Job? = null
+    private var loadGeneration = 0
+
+    // grid geometry (raw panel pixels; the cover density is 160 so 1 design dp = 2px)
+    private var columns = 3
+    private var cellPx = 212
+    private var gapPx = 8
+    private var sidePad = 14
+    private var rowStep = 220
+    private var builtRows = 0
+    private val builtCells = ArrayList<Cell>()
+
+    // viewer
+    private var viewerIndex = -1
+    private var viewerGeneration = 0
+    private var downX = 0f
+    private var downY = 0f
+
+    private val thumbPool = Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "rcam-gallery-thumb").apply { isDaemon = true }
+    }
+    private val thumbCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    // ---------------------------------------------------------------- views
+
+    val root: FrameLayout = FrameLayout(activity).apply {
+        setBackgroundColor(BG)
+        visibility = View.GONE
+        isClickable = true
+        isFocusable = true
+        // Eat stray taps so nothing reaches the viewfinder underneath.
+        setOnClickListener { }
+    }
+
+    private val header: LinearLayout
+    private val titleView: TextView
+    private val actionsBox: LinearLayout
+    private val scroll: ScrollView
+    private val rowsBox: LinearLayout
+    private val loadingView: TextView
+    private val emptyView: TextView
+
+    private val viewer: FrameLayout
+    private val imageView: ImageView
+    private val videoView: VideoView
+    private val viewerCaption: TextView
+    private val viewerBack: TextView
+
+    private val confirmReset = Runnable {
+        if (confirmDelete) {
+            confirmDelete = false
+            renderHeader()
+        }
+    }
+
+    init {
+        val headerH = d(32)   // 64px
+
+        titleView = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 14f))
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        actionsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(sidePad, 0, sidePad, 0)
+            addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(actionsBox, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        root.addView(header, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, headerH, Gravity.TOP,
+        ).apply { topMargin = d(4) })
+
+        rowsBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(sidePad, d(4), sidePad, d(10))
+        }
+        scroll = ScrollView(activity).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            addView(rowsBox, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            setOnScrollChangeListener { _, _, _, _, _ -> ensureVisibleRows() }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> ensureVisibleRows() }
+        }
+        root.addView(scroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ).apply { topMargin = headerH + d(4) })
+
+        loadingView = TextView(activity).apply {
+            text = "加载中…"
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 13f))
+            setTextColor(UiToken.TEXT_LO)
+        }
+        root.addView(loadingView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
+
+        emptyView = TextView(activity).apply {
+            text = "还没有照片"
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 13f))
+            setTextColor(UiToken.TEXT_LO)
+            visibility = View.GONE
+        }
+        root.addView(emptyView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
+
+        // ---- full-screen viewer (slice over the grid) ----
+        imageView = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        videoView = VideoView(activity).apply { visibility = View.GONE }
+        viewerBack = actionButton("返回", NEUTRAL_BG, Color.WHITE) { closeViewer() }
+        viewerCaption = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 12f))
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(d(6), 0, d(6), 0)
+        }
+        val viewerBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(sidePad, d(4), sidePad, d(4))
+            addView(viewerBack, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ))
+            addView(viewerCaption, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        viewer = FrameLayout(activity).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            addView(imageView, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(videoView, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(viewerBar, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP,
+            ))
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x; downY = ev.y; true
+                    }
+                    android.view.MotionEvent.ACTION_UP -> {
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        if (abs(dx) > d(28) && abs(dx) > abs(dy) * 1.5f) {
+                            stepViewer(if (dx < 0) 1 else -1)
+                        }
+                        true
+                    }
+                    else -> true
+                }
+            }
+        }
+        root.addView(viewer, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+
+        renderHeader()
+    }
+
+    // ---------------------------------------------------------------- open / close
+
+    fun isOpen(): Boolean = root.visibility == View.VISIBLE
+
+    fun open() {
+        if (isOpen()) return
+        confirmDelete = false
+        selectMode = false
+        selected.clear()
+        viewer.visibility = View.GONE
+        viewerIndex = -1
+        root.visibility = View.VISIBLE
+        // A fresh open always starts at the newest item; mid-session rebuilds (after a
+        // delete) are the only ones that keep the scroll position.
+        scroll.scrollTo(0, 0)
+        renderHeader()
+        refresh()
+    }
+
+    fun close() {
+        if (!isOpen()) return
+        loadJob?.cancel()
+        loadGeneration++
+        if (viewer.visibility == View.VISIBLE) closeViewer()
+        root.removeCallbacks(confirmReset)
+        root.visibility = View.GONE
+    }
+
+    /** Back button / edge gesture. Returns true when the gallery consumed it. */
+    fun handleBack(): Boolean {
+        if (viewer.visibility == View.VISIBLE) {
+            closeViewer()
+            return true
+        }
+        if (!isOpen()) return false
+        if (selectMode) {
+            exitSelectMode()
+            return true
+        }
+        close()
+        return true
+    }
+
+    // ---------------------------------------------------------------- loading
+
+    private fun refresh() {
+        loadJob?.cancel()
+        val generation = ++loadGeneration
+        val service = CameraServerService.current
+        if (service == null) {
+            entries.clear()
+            loaded = true
+            loadingView.visibility = View.GONE
+            rebuildGrid()
+            renderHeader()
+            return
+        }
+        loaded = false
+        loadingView.visibility = View.VISIBLE
+        emptyView.visibility = View.GONE
+        loadJob = activity.lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val out = ArrayList<MediaEntry>()
+                var offset = 0
+                while (out.size < MAX_ITEMS) {
+                    val (total, page) = runCatching { service.listMedia(offset, PAGE) }
+                        .getOrDefault(0 to emptyList())
+                    if (page.isEmpty()) break
+                    out.addAll(page)
+                    offset += page.size
+                    if (out.size >= total) break
+                }
+                out
+            }
+            if (generation != loadGeneration) return@launch
+            entries = ArrayList(list)
+            loaded = true
+            selected.clear()
+            selectMode = false
+            confirmDelete = false
+            loadingView.visibility = View.GONE
+            rebuildGrid()
+            renderHeader()
+        }
+    }
+
+    // ---------------------------------------------------------------- header
+
+    private fun renderHeader() {
+        titleView.text = when {
+            selectMode -> "已选 ${selected.size} 项"
+            loaded -> "图库 · ${entries.size} 张"
+            else -> "图库"
+        }
+        actionsBox.removeAllViews()
+        if (selectMode) {
+            val all = entries.isNotEmpty() && selected.size >= entries.size
+            actionsBox.addView(actionButton(if (all) "取消全选" else "全选", NEUTRAL_BG, Color.WHITE) {
+                toggleSelectAll()
+            }, actionLp())
+            val canDelete = selected.isNotEmpty()
+            val deleteLabel = when {
+                !canDelete -> "删除"
+                confirmDelete -> "确认删除 ${selected.size}"
+                else -> "删除 ${selected.size}"
+            }
+            actionsBox.addView(actionButton(
+                deleteLabel,
+                if (canDelete) UiToken.REC_SOLID else 0x33E5243F,
+                if (canDelete) Color.WHITE else 0x80FFFFFF.toInt(),
+            ) { onDeleteTap() }, actionLp())
+            actionsBox.addView(actionButton("取消", NEUTRAL_BG, Color.WHITE) { exitSelectMode() }, actionLp())
+        } else {
+            actionsBox.addView(actionButton("选择", UiToken.ACCENT, UiToken.ON_ACCENT) {
+                enterSelectMode(null)
+            }, actionLp())
+            actionsBox.addView(actionButton("返回", NEUTRAL_BG, Color.WHITE) { close() }, actionLp())
+        }
+    }
+
+    private fun actionLp(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = d(3) }
+
+    private fun actionButton(label: String, bg: Int, fg: Int, onClick: () -> Unit): TextView =
+        TextView(activity).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 13f))
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setPadding(d(12), d(5), d(12), d(5))
+            background = rounded(bg, d(18))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    // ---------------------------------------------------------------- grid
+
+    private fun rebuildGrid() {
+        val keepScroll = scroll.scrollY
+        rowsBox.removeAllViews()
+        builtCells.clear()
+        builtRows = 0
+        if (entries.isEmpty()) {
+            emptyView.visibility = if (loaded) View.VISIBLE else View.GONE
+            return
+        }
+        emptyView.visibility = View.GONE
+        val width = panelWidth()
+        cellPx = ((width - sidePad * 2 - gapPx * (columns - 1)) / columns).coerceAtLeast(64)
+        rowStep = cellPx + gapPx
+        scroll.post {
+            scroll.scrollTo(0, keepScroll)
+            ensureVisibleRows()
+        }
+        ensureVisibleRows()
+    }
+
+    private fun panelWidth(): Int {
+        val w = root.width
+        if (w > 0) return w
+        val dm = activity.resources.displayMetrics
+        return maxOf(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun ensureVisibleRows() {
+        if (entries.isEmpty() || cellPx <= 0) return
+        val step = rowStep.coerceAtLeast(1)
+        val first = scroll.scrollY / step
+        val visible = (scroll.height.takeIf { it > 0 } ?: step) / step + 2
+        ensureRows(first + visible + 1)
+    }
+
+    private fun ensureRows(wantRows: Int) {
+        val totalRows = (entries.size + columns - 1) / columns
+        val want = wantRows.coerceAtMost(totalRows)
+        while (builtRows < want) {
+            val rowIndex = builtRows
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            for (c in 0 until columns) {
+                val index = rowIndex * columns + c
+                val lp = LinearLayout.LayoutParams(cellPx, cellPx)
+                if (c < columns - 1) lp.rightMargin = gapPx
+                if (index < entries.size) {
+                    val cell = makeCell(entries[index])
+                    builtCells.add(cell)
+                    row.addView(cell.frame, lp)
+                    loadThumb(cell)
+                } else {
+                    row.addView(View(activity), lp)
+                }
+            }
+            val rlp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { if (rowIndex > 0) topMargin = gapPx }
+            rowsBox.addView(row, rlp)
+            builtRows++
+        }
+    }
+
+    private class Cell(
+        val frame: FrameLayout,
+        val image: ImageView,
+        val badge: TextView,
+        val check: TextView,
+        val ring: View,
+        val entry: MediaEntry,
+    )
+
+    private fun makeCell(entry: MediaEntry): Cell {
+        val frame = FrameLayout(activity).apply {
+            background = rounded(CELL_BG, d(8))
+            clipToOutline = true
+            isClickable = true
+            isFocusable = true
+        }
+        val image = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        frame.addView(image, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        val badge = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 9f))
+            setTextColor(Color.WHITE)
+            background = rounded(0x99000000.toInt(), d(6))
+            setPadding(d(4), d(1), d(4), d(2))
+            visibility = View.GONE
+        }
+        if (entry.type == "video") {
+            badge.visibility = View.VISIBLE
+            badge.text = formatDuration(entry.durationMs)
+        }
+        frame.addView(badge, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.START,
+        ).apply { leftMargin = d(4); bottomMargin = d(4) })
+
+        val check = TextView(activity).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, UiToken.sp(resources, 10f))
+            setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
+        }
+        frame.addView(check, FrameLayout.LayoutParams(d(20), d(20), Gravity.TOP or Gravity.END).apply {
+            topMargin = d(4); rightMargin = d(4)
+        })
+
+        val ring = View(activity).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = d(8).toFloat()
+                setColor(Color.TRANSPARENT)
+                setStroke(d(2), UiToken.ACCENT)
+            }
+            isClickable = false
+        }
+        frame.addView(ring, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+
+        val cell = Cell(frame, image, badge, check, ring, entry)
+        frame.setOnClickListener {
+            if (selectMode) toggleSelect(entry) else openViewer(entries.indexOfFirst { it.id == entry.id })
+        }
+        frame.setOnLongClickListener {
+            if (!selectMode) {
+                enterSelectMode(entry)
+                true
+            } else false
+        }
+        bindSelection(cell)
+        return cell
+    }
+
+    private fun bindSelection(cell: Cell) {
+        val picked = cell.entry.id in selected
+        cell.check.visibility = if (selectMode) View.VISIBLE else View.GONE
+        cell.check.text = if (picked) "✓" else ""
+        cell.check.setTextColor(UiToken.ON_ACCENT)
+        cell.check.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (picked) {
+                setColor(UiToken.ACCENT)
+            } else {
+                setColor(0x66000000)
+                setStroke(2, 0xE6FFFFFF.toInt())
+            }
+        }
+        cell.ring.visibility = if (selectMode && picked) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshSelectionViews() {
+        for (cell in builtCells) bindSelection(cell)
+    }
+
+    // ---------------------------------------------------------------- selection
+
+    private fun enterSelectMode(first: MediaEntry?) {
+        selectMode = true
+        selected.clear()
+        if (first != null) selected.add(first.id)
+        confirmDelete = false
+        renderHeader()
+        refreshSelectionViews()
+    }
+
+    private fun exitSelectMode() {
+        if (!selectMode) return
+        selectMode = false
+        selected.clear()
+        confirmDelete = false
+        root.removeCallbacks(confirmReset)
+        renderHeader()
+        refreshSelectionViews()
+    }
+
+    private fun toggleSelect(entry: MediaEntry) {
+        if (!selected.remove(entry.id)) selected.add(entry.id)
+        renderHeader()
+        refreshSelectionViews()
+        scroll.post { ensureVisibleRows() }
+    }
+
+    private fun toggleSelectAll() {
+        val all = entries.isNotEmpty() && selected.size >= entries.size
+        selected.clear()
+        if (!all) for (e in entries) selected.add(e.id)
+        renderHeader()
+        refreshSelectionViews()
+    }
+
+    private fun onDeleteTap() {
+        if (selected.isEmpty()) return
+        if (!confirmDelete) {
+            confirmDelete = true
+            renderHeader()
+            root.removeCallbacks(confirmReset)
+            root.postDelayed(confirmReset, 3000)
+            return
+        }
+        root.removeCallbacks(confirmReset)
+        confirmDelete = false
+        deleteSelected()
+    }
+
+    private fun deleteSelected() {
+        val targets = entries.filter { it.id in selected }
+        if (targets.isEmpty()) return
+        val service = CameraServerService.current
+        if (service == null) {
+            notice("相机服务未运行")
+            return
+        }
+        activity.lifecycleScope.launch {
+            val (ok, failed) = withContext(Dispatchers.IO) {
+                val done = ArrayList<MediaEntry>()
+                val denied = ArrayList<MediaEntry>()
+                for (entry in targets) {
+                    val removed = runCatching { service.deleteMedia(entry) }.getOrDefault(false)
+                    if (removed) done.add(entry) else denied.add(entry)
+                }
+                done to denied
+            }
+            if (ok.isNotEmpty()) {
+                removeEntries(ok.map { it.id }.toSet())
+                notice("已删除 ${ok.size} 项")
+            }
+            if (failed.isEmpty()) return@launch
+            // MediaStore rows created by another app need the system consent dialog.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val uris = failed.mapNotNull { runCatching { service.mediaUri(it) }.getOrNull() }
+                val request = if (uris.isEmpty()) null else runCatching {
+                    MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                }.getOrNull()
+                if (request != null) {
+                    pendingConsent = failed
+                    runCatching {
+                        deleteConsentLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                    }.onFailure {
+                        pendingConsent = emptyList()
+                        notice("无法删除 ${failed.size} 项")
+                    }
+                    return@launch
+                }
+            }
+            notice("没有权限删除这 ${failed.size} 项")
+        }
+    }
+
+    private fun removeEntries(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        entries.removeAll { it.id in ids }
+        selected.removeAll(ids)
+        for (id in ids) thumbCache.remove(id)
+        if (viewer.visibility == View.VISIBLE && viewerIndex >= entries.size) closeViewer()
+        if (selectMode && selected.isEmpty()) {
+            // keep select mode; nothing selected now
+        }
+        rebuildGrid()
+        renderHeader()
+        refreshSelectionViews()
+    }
+
+    // ---------------------------------------------------------------- thumbnails
+
+    private fun loadThumb(cell: Cell) {
+        val id = cell.entry.id
+        val hit = thumbCache.get(id)
+        if (hit != null) {
+            cell.image.setImageBitmap(hit)
+            return
+        }
+        cell.image.tag = id
+        cell.image.setImageDrawable(null)
+        thumbPool.execute {
+            val bitmap = runCatching {
+                val file = CameraServerService.current?.mediaThumbOf(cell.entry)
+                if (file != null && file.exists()) decodeThumb(file) else null
+            }.getOrNull() ?: return@execute
+            thumbCache.put(id, bitmap)
+            activity.runOnUiThread {
+                if (cell.image.tag == id) cell.image.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    private fun decodeThumb(file: java.io.File): Bitmap? =
+        runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+
+    // ---------------------------------------------------------------- viewer
+
+    private fun openViewer(index: Int) {
+        if (index !in entries.indices) return
+        viewerIndex = index
+        viewer.visibility = View.VISIBLE
+        showViewerEntry()
+    }
+
+    private fun closeViewer() {
+        viewerGeneration++
+        runCatching { videoView.stopPlayback() }
+        videoView.visibility = View.GONE
+        imageView.setImageDrawable(null)
+        viewerIndex = -1
+        viewer.visibility = View.GONE
+    }
+
+    private fun stepViewer(delta: Int) {
+        val next = viewerIndex + delta
+        if (next !in entries.indices) return
+        viewerIndex = next
+        showViewerEntry()
+    }
+
+    private fun showViewerEntry() {
+        val entry = entries.getOrNull(viewerIndex) ?: return
+        val generation = ++viewerGeneration
+        runCatching { videoView.stopPlayback() }
+        videoView.visibility = View.GONE
+        videoView.setOnPreparedListener(null)
+        videoView.setOnErrorListener(null)
+        imageView.setImageDrawable(null)
+        imageView.visibility = View.VISIBLE
+        viewerCaption.text = "${viewerIndex + 1} / ${entries.size} · ${entry.name}"
+        val service = CameraServerService.current ?: return
+        if (entry.type == "video") {
+            val uri = runCatching { service.mediaUri(entry) }.getOrNull()
+            if (uri == null) {
+                notice("视频文件读不到")
+                return
+            }
+            imageView.visibility = View.GONE
+            videoView.visibility = View.VISIBLE
+            videoView.setOnPreparedListener { mp ->
+                mp.isLooping = true
+                videoView.start()
+            }
+            videoView.setOnErrorListener { _, _, _ ->
+                if (generation == viewerGeneration) notice("无法播放这个视频")
+                true
+            }
+            runCatching { videoView.setVideoURI(uri) }.onFailure { notice("无法播放这个视频") }
+            return
+        }
+        activity.lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uri = service.mediaUri(entry)
+                    decodeFull(entry, uri)
+                }.getOrNull()
+            }
+            if (generation != viewerGeneration) return@launch
+            if (bitmap == null) {
+                notice("图片读不到")
+                return@launch
+            }
+            imageView.setImageBitmap(bitmap)
+        }
+    }
+
+    /** Decode a photo for the 682×422 panel (2x headroom), honouring EXIF orientation. */
+    private fun decodeFull(entry: MediaEntry, uri: Uri?): Bitmap? {
+        val maxW = 1364
+        val maxH = 844
+        val resolver = activity.contentResolver
+        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(resolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val iw = info.size.width
+                    val ih = info.size.height
+                    if (iw > 0 && ih > 0) {
+                        val scale = minOf(maxW.toFloat() / iw, maxH.toFloat() / ih, 1f)
+                        if (scale < 1f) {
+                            decoder.setTargetSize(
+                                (iw * scale).roundToInt().coerceAtLeast(1),
+                                (ih * scale).roundToInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
+        }
+        // API 26–27 (or an ImageDecoder miss): plain stream decode with sample size.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            if (uri != null) {
+                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            } else {
+                CameraServerService.current?.mediaFileOf(entry)?.let {
+                    BitmapFactory.decodeFile(it.absolutePath, bounds)
+                }
+            }
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > maxW || bounds.outHeight / sample > maxH) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return runCatching {
+            if (uri != null) {
+                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            } else {
+                CameraServerService.current?.mediaFileOf(entry)?.let {
+                    BitmapFactory.decodeFile(it.absolutePath, opts)
+                }
+            }
+        }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun formatDuration(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        return String.format(Locale.US, "%d:%02d", total / 60, total % 60)
+    }
+
+    private fun rounded(color: Int, radiusPx: Int): GradientDrawable = GradientDrawable().apply {
+        cornerRadius = radiusPx.toFloat()
+        setColor(color)
+    }
+
+    private fun d(value: Int): Int = UiToken.dp(activity.resources, value)
+
+    companion object {
+        private const val PAGE = 200
+        private const val MAX_ITEMS = 2000
+        private const val BG = 0xFF0E1015.toInt()
+        private const val CELL_BG = 0xFF1B1E27.toInt()
+        private const val NEUTRAL_BG = 0x55FFFFFF
+    }
+}
