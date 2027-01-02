@@ -1859,13 +1859,21 @@ class MainActivity : ComponentActivity() {
             d.rotation == android.view.Surface.ROTATION_270
         val lp = previewView.layoutParams as? FrameLayout.LayoutParams ?: return
         if (!quarterTurn) {
+            // Display rotation 0 (the landscape lock SuperXflip keeps while we are on top):
+            // CameraX turns the sensor buffer so the viewfinder is upright in *logical*
+            // display coordinates. But the physical cover panel is mounted flipped 180°
+            // (that is why the UI tree carries root.rotation = 180f), and PreviewView is a
+            // child of that tree too — so the preview alone comes out upside-down and
+            // mirrored to the viewer. Counter-turn the PreviewView by 180° so it follows
+            // the same compensation as the rest of the UI. Verified 2027-01-02 by
+            // correlating a cover screenshot against a saved still (0.98 matched at 180°).
             if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
-                lp.height != FrameLayout.LayoutParams.MATCH_PARENT || previewView.rotation != 0f
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT || previewView.rotation != 180f
             ) {
                 lp.width = FrameLayout.LayoutParams.MATCH_PARENT
                 lp.height = FrameLayout.LayoutParams.MATCH_PARENT
                 previewView.layoutParams = lp
-                previewView.rotation = 0f
+                previewView.rotation = 180f
             }
             return
         }

@@ -508,13 +508,24 @@ class CameraController(
         analysisExecutor.shutdownNow()
     }
 
-    /** Accelerometer orientation, mirrored for the front lens. */
+    /**
+     * Accelerometer orientation, mirrored for the front lens.
+     *
+     * On this cover-only foldable the accelerometer axes are remapped by the SuperXflip
+     * sensor patch, so the stock accelerometer -> rotation table runs one quarter turn
+     * ahead of the camera's mounting: with the panel held upright the sensor reads ~90
+     * (table: ROTATION_270) while the HAL needs ROTATION_180 for an upright still
+     * (verified 2027-01-02: targetRotation 270 wrote EXIF orientation 3 and every saved
+     * photo came out 90° CCW off the real scene). Subtract one quarter turn before
+     * handing the rotation to CameraX.
+     */
     private fun captureRotation(): Int {
         val device = orientation.rotation
         // Lying flat makes the accelerometer useless, so fall back to how the UI is rotated.
         val chosen = if (orientation.reliable) device else displayRotation().takeIf { it >= 0 } ?: device
         val mirror = currentInfo()?.let { facing(it) == CameraSelector.LENS_FACING_FRONT } == true
-        return DeviceOrientation.surfaceRotation(if (mirror) OrientationMath.mirror(chosen) else chosen)
+        val oriented = if (mirror) OrientationMath.mirror(chosen) else chosen
+        return DeviceOrientation.surfaceRotation((oriented + 3) % 4)
     }
 
     private fun displayRotation(): Int = runCatching {
