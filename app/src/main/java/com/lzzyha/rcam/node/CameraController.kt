@@ -199,7 +199,7 @@ class CameraController(
     init {
         // A leftover "1" in torch_on from a previous session would keep the LED on while the
         // UI says OFF; re-sync the flag from the persisted mode on every start.
-        writeTorchFlag(FlashMode.continuousTorch(flashMode))
+        writeTorchFlag(if (FlashMode.continuousTorch(flashMode)) "1" else "0")
     }
 
     /**
@@ -384,7 +384,7 @@ class CameraController(
         // Continuous TORCH holds the flag high; ON/AUTO keep it low until a still fires.
         // The superxflip_cover module's torch-watch.sh drives the LED directly via sysfs
         // because the vivo HAL resets FLASH_MODE_TORCH ~20-90 ms after each repeating request.
-        writeTorchFlag(steady)
+        writeTorchFlag(if (steady) "1" else "0")
         cameraExecutor.execute {
             runCatching { camera?.cameraControl?.enableTorch(steady) }
         }
@@ -399,10 +399,9 @@ class CameraController(
      * Shared by continuous TORCH (flag held at "1") and capture flash (pulsed to "1"
      * across [capturePhotoOnce], then released to "0" in its finally block).
      */
-    internal fun writeTorchFlag(on: Boolean) {
+    internal fun writeTorchFlag(value: String) {
         runCatching {
-            java.io.File(context.getExternalFilesDir(null), "torch_on")
-                .writeText(if (on) "1" else "0")
+            java.io.File(context.getExternalFilesDir(null), "torch_on").writeText(value)
         }
     }
 
@@ -649,9 +648,10 @@ class CameraController(
                 "flashMode=${flashMode.key}, fireFlash=$fireFlash (avgY=${ambientAvgY.toInt()}, iso=$ambientIso)",
         )
         if (fireFlash) {
-            // The root watcher polls torch_on every 50 ms; give it one full poll before the
-            // shutter opens so the LED is already at 200/500 when the frame is exposed.
-            writeTorchFlag(true)
+            // "F" tells the root watcher to drive the LED at full 500/500, not TORCH's
+            // 200/500 steady level. Give it one 50 ms poll before opening the shutter so
+            // the burst is already lit when the frame is exposed.
+            writeTorchFlag("F")
             Thread.sleep(90)
         }
         try {
@@ -680,8 +680,13 @@ class CameraController(
             unmirrorPhoto(target, activeLensMirrored())
         } finally {
             // TORCH is never affected: shouldFlashOnCapture(TORCH) is false, so fireFlash
-            // is false there and the steady flag stays at "1".
-            if (fireFlash) writeTorchFlag(false)
+            // is false there and the steady flag stays at "1". For ON/AUTO hold the full-
+            // power burst another 450 ms after the shutter so it is actually visible to
+            // the eye (a ~0.1 s / 40% pulse was reported as "no light at all").
+            if (fireFlash) {
+                Thread.sleep(450)
+                writeTorchFlag("0")
+            }
         }
     }
 
@@ -1000,7 +1005,7 @@ class CameraController(
             // leaving the UI amber and the LED dark. Re-apply it on every new Camera.
             if (isTorchOn()) {
                 runCatching { camera?.cameraControl?.enableTorch(true) }
-                writeTorchFlag(true)
+                writeTorchFlag("1")
             }
         }
         applySceneControls()
